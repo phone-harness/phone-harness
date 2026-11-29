@@ -6,9 +6,7 @@ which is what lets helpers.py carry no platform knowledge at all: `nav.home`
 means the same thing to an iPhone and a Pixel, though one is a Cmd+1 keystroke
 into a video stream and the other is a KEYCODE_HOME over adb.
 
-This mirrors browser-harness, where helpers.py has no idea whether the browser
-is local or in the cloud because everything funnels through cdp(). Phones have
-no shared wire protocol to funnel through — SkyLight event records and adb have
+Phones have no shared wire protocol — SkyLight event records and adb have
 nothing in common — so the shared layer is this vocabulary instead.
 
     screen.capture      path=None       -> (png_path, bounds)
@@ -53,6 +51,16 @@ nothing in common — so the shared layer is this vocabulary instead.
         inventory; Android has no Spotlight. A fake Back that guesses at an
         edge swipe returns a result the caller cannot tell from a real one.
 
+    device.wake                         -> {state, was, woke, through}
+
+        Turns the screen on and gets past the lock screen and StandBy.
+        `state` is what the phone is left in, 'ready' when it takes input;
+        `was` is what it was found in; `woke` is False when nothing had to
+        be pressed. It never enters a passcode: a cloud iPhone is set up
+        without one, and one that has one ends 'locked'. Unsupported where
+        the harness has no such control, and a phone on the desk is one: its
+        owner unlocks it.
+
     session.state                       -> backend-defined string, 'ready' when usable
     session.require                     -> bounds, or raise telling the USER what to do
     session.refocus                     -> None    (a no-op where nothing needs focus)
@@ -60,6 +68,12 @@ nothing in common — so the shared layer is this vocabulary instead.
 
     focus.probe                         -> opaque snapshot
     focus.diff          before, after   -> {raised, stole_focus}
+
+    url.open            url             -> app id
+
+        Opens an https link in the phone's browser. The link arrives whole,
+        without typing or the clipboard. Unsupported where the phone has no
+        such path; a link is often a credential, so it is never logged.
 
         Whether driving the phone disturbed whatever the user was doing. Two
         separate questions on purpose: taking keyboard focus is a mild
@@ -92,8 +106,10 @@ OP_NAMES = (
     "input.keys", "input.text",
     "nav.home", "nav.back", "nav.recents",
     "apps.launch", "apps.current", "apps.list",
+    "device.wake",
     "session.state", "session.require", "session.refocus", "session.detail",
     "focus.probe", "focus.diff",
+    "url.open",
     "tree", "raw",
 )
 
@@ -142,8 +158,25 @@ def connect(platform=None, **kw):
             # A phone rented with `cloud start` is the one meant, even on a
             # Mac whose default is the iPhone. An explicit platform still wins.
             from . import cloud
-            if cloud.attached():
+            rented = cloud.attached()
+            if rented and rented["link"]["kind"] == "control":
+                from .remote import Remote
+                return Remote(rented["link"]["url"], rented["link"]["token"])
+            if rented:
                 platform = "android"
+            else:
+                # The agent was driving a cloud phone and it ended. Falling
+                # through would run the next script on whatever phone is on
+                # this desk. Say so, and name the command that starts the
+                # same catalog phone again. This does not rent one itself.
+                lost = cloud.lost()
+                if lost:
+                    # Reporting clears the stored note so the next command does
+                    # not repeat it. This call still fails, and so does a later
+                    # call in this process: lost() remembers what it reported.
+                    if lost.get("sid") not in cloud._reported_dead:
+                        cloud.report_ended(lost)
+                    raise cloud.CloudPhoneError(cloud.ended_message(lost))
     platform = platform.lower()
     if platform in ("ios", "iphone", "ipad"):
         if sys.platform != "darwin":

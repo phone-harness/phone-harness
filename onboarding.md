@@ -5,10 +5,20 @@ possible: detect what is already in place, and stop only for the steps that
 need the user's hands. Tell them exactly what to do on the phone or in System
 Settings, then wait.
 
+## 0. Look before you ask
+
+Check what this machine has: the OS, whether you can run and install
+commands, network access, and any phone (`phone-harness doctor`). Then tell
+the user in a sentence or two what you can drive from here, for example "This
+is a Linux box with no phone attached, so I can use a cloud iPhone or Android."
+iPhone Mirroring needs a Mac; without a Mac or a phone, the cloud (step 6) is
+the setup. If you cannot install anything, use the API:
+https://github.com/phone-harness/phone-harness/blob/main/setup/api.md
+
 ## 1. One question
 
 "Which phone should be your default — your iPhone, an Android on your desk,
-or an Android in the cloud?" (Both an iPhone and an Android is fine: set up
+or a phone in the cloud (Android or iPhone)?" (Both an iPhone and an Android is fine: set up
 each, then ask which is the default.) Someone with no phone at all picks the
 cloud: for them, step 6 is the setup and the demo runs there.
 
@@ -18,11 +28,12 @@ Works through the macOS iPhone Mirroring app. Two things only the user can do:
 
 - Pair iPhone Mirroring with the phone once (open the app; the pairing prompts
   need the physical phone).
-- Grant the terminal **Accessibility** and **Screen Recording** in System
-  Settings → Privacy & Security (Screen Recording takes effect after the
-  terminal restarts).
+- Grant **Accessibility** and **Screen Recording** in System Settings →
+  Privacy & Security to the app that runs your commands (a terminal, or your
+  own agent app). `phone-harness doctor ios` names that app. Screen Recording
+  takes effect after that app restarts.
 
-Check first — `phone-harness --doctor ios` — and only ask for what is missing.
+Check first — `phone-harness doctor ios` — and only ask for what is missing.
 Whenever you capture or verify the screen, bring the Mirroring window forward
 so the user can see what you're doing.
 
@@ -43,8 +54,8 @@ Check with `phone-harness android` and `phone-harness --doctor android`.
 ## 4. Verify
 
 `phone-harness --doctor` for the default phone (add `ios` or `android` to
-check the other), then a read-only proof: take a screenshot and read the
-screen back to the user.
+check the other), then a read-only proof: `screenshot()` and `screen()`,
+and read what came back to the user.
 
 ## 5. Demo (opt-in)
 
@@ -77,12 +88,23 @@ in the summary and move on. If yes:
 - Once signed in: `phone-harness cloud start` (it opens the live view in their
   browser), then the same demo as step 5 on the cloud phone — open
   phone-harness.com in Chrome, offer the star — and `phone-harness cloud
-  stop`. Keep it to a few minutes: the credit is theirs.
+  stop`. Keep it to a few minutes: a cloud Android bills by the minute and the
+  credit is theirs. (A cloud iPhone is a flat subscription: it does not bill by
+  the minute.)
+- A user who wants a cloud iPhone and has none on the account (`phone-harness
+  cloud ls` lists no iOS phone) reserves one: ask whether it should have an
+  eSIM, which plan, how many, and what it is for, then `phone-harness cloud
+  reserve ...`. Reserving takes a $20 per phone refundable deposit. The
+  command prints a quote, which is authoritative, and a Stripe Checkout link.
+  Hand them the link and stop: paying is theirs, like signing up.
+  Reservations are for iPhones only (with or without eSIM). Cloud Android
+  emulators are on the $20 plan and are not reserved.
 
 ## Rules
 
 Never type a PIN. Never change a phone setting without asking. Never sign the
 user up for anything or spend their cloud credit beyond the proof. Connecting
 the phone is the user's job — relay the doctor's message and wait; don't
-retry-loop. After this, day-to-day usage is `SKILL.md`; setup reference and
-troubleshooting are `install.md`.
+retry-loop. After this, day-to-day usage is the phone-harness skill.
+Setup reference and troubleshooting:
+https://github.com/phone-harness/phone-harness/blob/main/install.md.

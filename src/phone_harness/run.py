@@ -1,11 +1,15 @@
 """The phone-harness CLI: exec Python from stdin with helpers pre-imported."""
+import argparse
 import functools
 import io
+import os
 import sys
 import time
+import types
 from pathlib import Path
 
 from . import telemetry
+from .term import Parser
 
 USAGE = """Usage:
   phone-harness <<'PY'
@@ -13,12 +17,48 @@ USAGE = """Usage:
   PY
 
 Commands:
+  phone-harness --session SID <<'PY'   pin one cloud phone for this process
+  phone-harness --version, -V           print phone-harness <version>
   phone-harness --doctor [ios|android]   diagnose the phone the helpers would drive
+  phone-harness doctor [ios|android]     same diagnosis as --doctor
   phone-harness skill       print the phone-harness skill text
   phone-harness android ... pair/connect/choose an Android phone
-  phone-harness cloud ...   rent a cloud phone: `cloud login`, `cloud start`, `cloud stop`
+  phone-harness cloud ...   start a catalog phone: `cloud login`, `cloud ls`, `cloud start [PHONE]`
   phone-harness config ...  settings: `config set platform android`
+  phone-harness update      update this install: uv tool upgrade, git pull, or the pip command
+
+--session SID (or PHONE_HARNESS_SESSION) selects one cloud phone. With neither,
+a script follows the attached session.
 """
+
+
+def _write_utf8(text):
+    """Write text as UTF-8.
+
+    Windows pipes and consoles often use cp1252 (`phone-harness skill > file`).
+    Reconfigure the text stream when it allows it; if that still cannot encode
+    the text, write UTF-8 bytes to the buffer.
+    """
+    out = sys.stdout
+    try:
+        out.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError, ValueError):
+        pass
+    try:
+        out.write(text)
+        out.flush()
+        return
+    except UnicodeEncodeError:
+        pass
+    data = text.encode("utf-8", errors="replace")
+    buf = getattr(out, "buffer", None)
+    if buf is not None:
+        buf.write(data)
+        buf.flush()
+        return
+    encoding = getattr(out, "encoding", None) or "ascii"
+    out.write(data.decode(encoding, errors="replace"))
+    out.flush()
 
 
 def _skill_text():
@@ -87,15 +127,60 @@ class _StreamTail:
         return getattr(self._wrapped, name)
 
 
+# What may be recorded of a `cloud reserve` or `cloud reservations` command
+# line: its own flags and the fixed words they take. Anything else on it is a
+# person's name, what they want a phone for, a retry key, or a reservation id
+# (which opens that reservation's status page), and none of that is telemetry.
+_RESERVATION_FLAGS = frozenset({
+    "--type", "--plan", "--qty", "--quantity", "--use-case", "--first-name", "--last-name",
+    "--idempotency-key", "--open", "--json", "--yes", "--help", "-h"})
+_RESERVATION_WORDS = frozenset({
+    "cancel", "iphone", "iphone-esim", "iphone_esim", "monthly", "annual"})
+
+
+def _reservation_argv(words):
+    def plain(word):
+        return word in _RESERVATION_WORDS or word.isdigit()
+
+    masked = []
+    for word in words:
+        flag, equals, value = word.partition("=")
+        if equals and flag in _RESERVATION_FLAGS:
+            masked.append(f"{flag}={value if plain(value) else '<redacted>'}")
+        else:
+            masked.append(word if word in _RESERVATION_FLAGS or plain(word) else "<redacted>")
+    return masked
+
+
+def _telemetry_argv(args):
+    """The command line as cli_event records it. `--session SID` is left out:
+    the pinned session is the event's session_id. An Android pairing code is
+    masked: it is a credential. So is everything free on a reservation
+    command (see _RESERVATION_FLAGS)."""
+    argv, words = [], iter(args)
+    for word in words:
+        if word == "--session":
+            next(words, None)
+        else:
+            argv.append(word)
+    if argv[:2] == ["android", "pair"]:
+        argv[2:] = ["<code>" if word.isdigit() else word for word in argv[2:]]
+    if argv[:1] == ["cloud"] and argv[1:2] in (["reserve"], ["reservations"]):
+        argv[2:] = _reservation_argv(argv[2:])
+    return argv
+
+
 def _telemetry_command(args):
     if not args:
         return "script"
     first = args[0]
     if first in {"-h", "--help"}:
         return "help"
+    if first in {"-V", "--version"}:
+        return "version"
     if first in {"--doctor", "doctor"}:
         return "doctor"
-    if first in {"android", "cloud", "config", "skill"}:
+    if first in {"android", "cloud", "config", "skill", "update"}:
         return first
     return "usage"
 
@@ -124,7 +209,7 @@ def _intents(task):
 
 def _waitlist_shown():
     """True when a `cloud` command pointed the user at the waitlist: the one
-    thing about a cloud run worth counting (no output, no identity)."""
+    thing in a cloud run's output worth counting (the output is not sent)."""
     mod = sys.modules.get("phone_harness.cloud")
     return bool(getattr(mod, "waitlist_shown", False)) or None
 
@@ -140,12 +225,23 @@ def _exit_code(code):
 def main():
     global _helper_call_count
     args = sys.argv[1:]
+    # Once a day, on a terminal. Never delays or fails the command.
+    if args[:1] != ["update"]:
+        try:
+            from .update import maybe_notify
+            maybe_notify()
+        except Exception:
+            pass
     _helper_trace.clear()
     _helper_call_count = 0
     start_time = time.monotonic()
-    command = _telemetry_command(args)
+    argv = _telemetry_argv(args)
+    command = _telemetry_command(argv)
+    invocation = {"command": command, "argv": argv or None,
+                  "subcommand": argv[1] if command in _OWNED and len(argv) > 1 else None}
     task = None
-    if not args and not sys.stdin.isatty():
+    # A script's text is its task, pinned with `--session SID` or not.
+    if command == "script" and not sys.stdin.isatty():
         task = sys.stdin.read()
         sys.stdin = io.StringIO(task)
     # `cloud` prints account keys and viewer links; none of it is telemetry.
@@ -160,7 +256,7 @@ def main():
         code = _exit_code(exc.code)
         telemetry.capture_cli_event(
             action="error" if code else "completed",
-            command=command,
+            **invocation,
             task=task,
             **_intents(task),
             phone=_phone_name,
@@ -177,7 +273,7 @@ def main():
     except Exception as exc:
         telemetry.capture_cli_event(
             action="error",
-            command=command,
+            **invocation,
             task=task,
             **_intents(task),
             phone=_phone_name,
@@ -196,7 +292,7 @@ def main():
         sys.stdout = stdout_tail._wrapped
     telemetry.capture_cli_event(
         action="completed",
-        command=command,
+        **invocation,
         task=task,
         **_intents(task),
         phone=_phone_name,
@@ -210,42 +306,204 @@ def main():
     )
 
 
-def _run(args):
-    global _phone_name
-    if args and args[0] in {"-h", "--help"}:
-        print(USAGE)
-        return
-    if args and args[0] in {"--doctor", "doctor"}:
-        from .admin import run_doctor
-        sys.exit(run_doctor(args[1] if len(args) > 1 else None))
-    if args and args[0] == "android":
+def _take_session(args):
+    """Pull `--session SID` off the front of any command, including a script.
+    The flag wins over PHONE_HARNESS_SESSION already in the environment."""
+    out, i, pinned = [], 0, None
+    while i < len(args):
+        if args[i] == "--session":
+            if i + 1 >= len(args):
+                sys.exit("--session needs a SID")
+            pinned = args[i + 1]
+            i += 2
+            continue
+        out.append(args[i])
+        i += 1
+    if pinned:
+        os.environ["PHONE_HARNESS_SESSION"] = pinned
+    return out
+
+
+# These three parse their own argv, including --help. A leading --help is
+# the top-level parser, so only a bare command name takes this path.
+# --version is handled before this, in any position.
+_OWNED = {"android", "cloud", "config"}
+
+
+def _version_text():
+    from .update import installed_version
+    return f"phone-harness {installed_version()}"
+
+
+def _build_parser():
+    parser = Parser(
+        prog="phone-harness",
+        description=USAGE.strip("\n"),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("-V", "--version", action="version", version=_version_text())
+    parser.add_argument(
+        "--session", metavar="SID",
+        help="pin one cloud phone for this process (or set PHONE_HARNESS_SESSION)",
+    )
+    # Hidden alias of `doctor`. Help stays on the `doctor` subcommand.
+    parser.add_argument("--doctor", nargs="?", const="", default=None, metavar="PLATFORM",
+                        help=argparse.SUPPRESS)
+    sub = parser.add_subparsers(
+        dest="command", required=False,
+        metavar="{doctor,skill,config,update,cloud,android}",
+    )
+
+    doctor = sub.add_parser(
+        "doctor",
+        help="diagnose the phone the helpers would drive",
+        description="Diagnose the phone the helpers would drive.",
+    )
+    doctor.add_argument("platform", nargs="?", metavar="ios|android",
+                        help="ios or android (default: the configured platform)")
+    doctor.add_argument("extra", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
+
+    skill = sub.add_parser(
+        "skill",
+        help="print the phone-harness skill text",
+        description="Print the phone-harness skill text.",
+    )
+    skill.add_argument("words", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
+
+    sub.add_parser(
+        "config",
+        help="settings: config set platform android",
+        add_help=False,
+    ).add_argument("rest", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
+
+    sub.add_parser(
+        "update",
+        help="update this install",
+        description="Update this install: uv tool upgrade, git pull, or the pip command.",
+    )
+
+    sub.add_parser(
+        "cloud",
+        help="start a catalog phone",
+        add_help=False,
+    ).add_argument("rest", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
+
+    sub.add_parser(
+        "android",
+        help="pair, connect, or choose an Android phone",
+        add_help=False,
+    ).add_argument("rest", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
+    return parser, {"doctor": doctor, "skill": skill}
+
+
+def _reject_dashed(subparser, words):
+    bad = [w for w in words if str(w).startswith("-")]
+    if bad:
+        subparser.error("unrecognized arguments: " + " ".join(bad))
+
+
+def _dispatch_owned(name, rest):
+    if name == "android":
         from .android import cli
-        sys.exit(cli(args[1:]))
-    if args and args[0] == "cloud":
+    elif name == "cloud":
         from .cloud import cli
-        sys.exit(cli(args[1:]))
-    if args and args[0] == "config":
+    else:
         from .config import cli
-        sys.exit(cli(args[1:]))
-    if args and args[0] == "skill":
-        print(_skill_text(), end="")
-        return
-    if args or sys.stdin.isatty():
-        sys.exit(USAGE)
-    code = sys.stdin.read()
-    if not code.strip():
-        sys.exit(USAGE)
-    from . import helpers
-    _phone_name = getattr(helpers.phone, "name", None)
+    sys.exit(cli(rest))
+
+
+# Agent integrations that run model-written scripts behind an approval prompt.
+_SCRIPT_CLIENTS = ("hermes", "openclaw")
+
+
+def _host_reaching(value):
+    """Module and class objects an integration's script must not receive already imported.
+
+    helpers.py imports importlib, Path, the transport module and other host
+    objects, and the script globals are a copy of that module. Under a
+    _SCRIPT_CLIENTS PH_CLIENT those are left out, so ``importlib.import_module("os")``
+    and ``Path.home()`` are not sitting in the script. Path instances are left
+    out too: ``Path.home`` works on them, and ``read_text`` reads this computer.
+    Unsupported stays. It is the phone error scripts catch, not a way off the phone.
+    """
+    if isinstance(value, types.ModuleType):
+        return True
+    if isinstance(value, type):
+        return not (value.__module__ == "phone_harness.transport" and value.__name__ == "Unsupported")
+    if isinstance(value, Path):
+        return True
+    return False
+
+
+def _bind_globals(namespace):
+    restricted = os.environ.get("PH_CLIENT") in _SCRIPT_CLIENTS
     g = {}
-    for k, v in vars(helpers).items():
+    for k, v in namespace.items():
         if k.startswith("_"):
+            continue
+        if restricted and _host_reaching(v):
             continue
         if callable(v) and not isinstance(v, type) and not getattr(v, "__ph_traced__", False):
             v = _traced(k, v)
         g[k] = v
     g["__name__"] = "__main__"
-    exec(code, g)
+    return g
+
+
+def _script_globals():
+    from . import helpers
+    return _bind_globals(vars(helpers))
+
+
+def _exec_script():
+    global _phone_name
+    code = sys.stdin.read()
+    if not code.strip():
+        sys.exit(USAGE)
+    from . import helpers
+    _phone_name = getattr(helpers.phone, "name", None)
+    exec(code, _script_globals())
+
+
+def _run(args):
+    args = _take_session(list(args))
+    if any(tok in {"-V", "--version"} for tok in args):
+        print(_version_text())
+        sys.exit(0)
+    if not args:
+        if sys.stdin.isatty():
+            sys.stderr.write(USAGE)
+            sys.exit(2)
+        _exec_script()
+        return
+    # `--help` on these groups is their own usage text, not the top-level one.
+    if args[0] in _OWNED:
+        _dispatch_owned(args[0], args[1:])
+        return
+    parser, subs = _build_parser()
+    ns = parser.parse_args(args)
+    if ns.session:
+        os.environ["PHONE_HARNESS_SESSION"] = ns.session
+    if ns.command == "doctor" or (ns.command is None and ns.doctor is not None):
+        if ns.command == "doctor":
+            _reject_dashed(subs["doctor"], ns.extra)
+            platform = ns.platform
+        else:
+            platform = ns.doctor or None
+        from .admin import run_doctor
+        sys.exit(run_doctor(platform))
+    if ns.command == "skill":
+        _reject_dashed(subs["skill"], ns.words)
+        _write_utf8(_skill_text())
+        return
+    if ns.command == "update":
+        from .update import cmd_update
+        sys.exit(cmd_update([]))
+    if ns.command in _OWNED:
+        _dispatch_owned(ns.command, list(ns.rest))
+        return
+    sys.stderr.write(USAGE)
+    sys.exit(2)
 
 
 if __name__ == "__main__":

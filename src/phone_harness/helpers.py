@@ -1,7 +1,12 @@
 """Phone control — one flat API over any device.
 
 Core helpers live here. Agent-editable helpers live in
-PH_AGENT_WORKSPACE/agent_helpers.py (defaults to <repo>/agent-workspace).
+PH_AGENT_WORKSPACE/agent_helpers.py. A checkout uses
+<repo>/agent-workspace. A pip or uv install uses
+~/.phone-harness/agent-workspace, or
+~/.local/share/phone-harness/agent-workspace when ~/.phone-harness is
+itself a git checkout. That directory is created from the packaged
+defaults when it is missing; an existing one is left alone.
 
 Everything below is a thin wrapper over send(), which is defined first on
 purpose: the helpers are conveniences, not a wall. Drop to send() for anything
@@ -13,16 +18,16 @@ live inside one backend each, behind the ops documented in transport.py, so
 `nav.home` and `screen.text` mean the same thing everywhere even though an
 iPhone answers them with a Cmd+1 keystroke and Vision OCR.
 """
-import hashlib, importlib.util, os, time
+import hashlib, importlib.util, time
 from pathlib import Path
 
 from . import transport
 from .transport import Unsupported          # re-exported for agent scripts
+from .workspace import agent_workspace, repo_root
 
 CORE_DIR = Path(__file__).resolve().parent
-REPO_ROOT = CORE_DIR.parent.parent
-AGENT_WORKSPACE = Path(
-    os.environ.get("PH_AGENT_WORKSPACE", REPO_ROOT / "agent-workspace"))
+REPO_ROOT = repo_root()
+AGENT_WORKSPACE = agent_workspace()
 
 # The default device. connect() returns a fresh backend, so a script needing
 # two phones at once can hold them side by side instead of being limited to
@@ -57,14 +62,33 @@ def connection_state():
 
     On iPhone Mirroring: 'ready' | 'blocked' | 'no-window' | 'not-running',
     where 'blocked' means an interstitial is up and nothing should be tapped
-    or typed until the user clears it.
+    or typed until it is cleared — ensure_device() tries that once.
+    screenshot() and screen_info() still work while blocked if the mirroring
+    window is open.
+
+    connection_detail() is the reason, as text already in the window. It
+    does not take a screenshot.
     """
     return send("session.state")
 
 
+def connection_detail():
+    """Why connection_state() is not 'ready', without a screenshot.
+
+    On iPhone Mirroring this is the labels and button titles in the
+    mirroring window. Empty when the phone is live, because that image
+    has no such text. On Android it is the adb device list.
+    """
+    return send("session.detail")
+
+
 def ensure_device():
-    """Screen bounds if the device is usable, else raise telling the user what
-    they physically need to do. Never reconnects — that is the user's job."""
+    """Screen bounds once the device is usable, else raise telling the user
+    what they physically need to do.
+
+    On iPhone Mirroring this launches the app if it is not running and
+    presses the interstitial's Connect once; what it cannot clear (an
+    unlocked phone, a login prompt) comes back as the error text."""
     return send("session.require")
 
 
@@ -82,7 +106,10 @@ def find_window():
 
 
 def screen_info():
-    """{window, frontmost, img_px} — bounds, focus state, capture size."""
+    """{window, frontmost, img_px} — bounds, focus state, capture size.
+
+    On iPhone Mirroring this still works when the session is blocked, as
+    long as the mirroring window exists."""
     from . import ocr as _vision
     path, win = send("screen.capture")
     w, h = _vision.image_size(path)
@@ -91,9 +118,15 @@ def screen_info():
 
 
 def screenshot(path=None):
-    """Capture the screen to a PNG and return its path. View it to see the
-    phone; combine with ocr() for coordinates."""
+    """Capture the screen to a PNG, print its path, and return it. View it
+    to see the phone; combine with screen() for coordinates.
+
+    The printed path is how a caller that only sees stdout can hand the
+    image back. On iPhone Mirroring this still works when
+    connection_state() is not 'ready', as long as the mirroring window
+    exists. Looking does not press Connect."""
     p, _ = send("screen.capture", path=path)
+    print(p)
     return p
 
 
@@ -143,12 +176,18 @@ def interruption(before, after):
 
 # --- reading the screen -----------------------------------------------------
 
-def ocr(min_confidence=0.3):
+def screen(min_confidence=0.3):
     """All visible text with tap-ready centers: [{text, confidence, source,
     x, y, w, h}]. Prefer this over eyeballing screenshots for anything with a
     text label. `source` is "pixels" when a recogniser inferred the string and
-    "tree" when the OS reported it exactly."""
+    "tree" when the OS reported it exactly.
+
+    On Android the boxes come from the accessibility tree. On iPhone Mirroring
+    they come from recognizing the text in the mirror."""
     return send("screen.text", min_confidence=min_confidence)
+
+
+ocr = screen  # old name, still called by existing helpers and skills
 
 
 def ocr_pixels(min_confidence=0.3):
@@ -160,7 +199,7 @@ def ocr_pixels(min_confidence=0.3):
 def find_text(query, exact=False):
     """Visible text matching query (case-insensitive substring by default)."""
     q = query.lower()
-    return [o for o in ocr()
+    return [o for o in screen()
             if (o["text"].lower() == q if exact else q in o["text"].lower())]
 
 
@@ -169,7 +208,7 @@ def tap_text(query, index=0, exact=False):
     failure, so the next step is informed."""
     hits = find_text(query, exact=exact)
     if not hits:
-        visible = [o["text"] for o in ocr()][:30]
+        visible = [o["text"] for o in screen()][:30]
         raise RuntimeError(f"no visible text matches {query!r}; saw: {visible}")
     hit = hits[index]
     tap(hit["x"], hit["y"])
@@ -179,7 +218,7 @@ def tap_text(query, index=0, exact=False):
 # --- accessibility tree (where the device has one) --------------------------
 
 def ui():
-    """The accessibility tree. Exact where ocr() is inferred. Raises
+    """The accessibility tree. Exact where screen() is inferred. Raises
     Unsupported on iPhone Mirroring, whose window is an opaque video stream —
     gate on supports('tree')."""
     return send("tree")
@@ -282,7 +321,7 @@ def _point(at, win):
     Aiming at the centre of Weather hits the temperature readout, which does
     not scroll, while the hourly strip below it does.
 
-    `at` may be (x, y) in screen points, or any box from ocr()/find_text()/
+    `at` may be (x, y) in screen points, or any box from screen()/find_text()/
     find_nodes() — so `scroll("right", at=find_text("Now")[0])` reads the way
     you would say it.
     """
@@ -344,7 +383,7 @@ def scroll(direction="down", amount=0.3, at=None):
     'down' reveals content further down the list, 'right' what is off to the
     right. `amount` is a fraction of the screen.
 
-    `at` aims the gesture — (x, y) or a box from ocr()/find_text(). Only the
+    `at` aims the gesture — (x, y) or a box from screen()/find_text(). Only the
     scroll view under that point moves, so pass it whenever the thing you want
     to scroll is not the full-screen list: a horizontal strip, a carousel, an
     inner list. Defaults to the window centre.
@@ -371,7 +410,7 @@ def _content_texts(min_conf=0.4, top_frac=0.06, bottom_frac=0.92):
     win = _win()
     top = win["y"] + win["h"] * top_frac
     bot = win["y"] + win["h"] * bottom_frac
-    return [o for o in ocr()
+    return [o for o in screen()
             if top < o["y"] < bot and o["confidence"] >= min_conf]
 
 
@@ -518,6 +557,18 @@ def home():
     return send("nav.home")
 
 
+def wake():
+    """Wake a cloud iPhone that is asleep, on its lock screen or showing the
+    StandBy clock, and get it past the lock screen. Returns {state, was, woke,
+    through}: `state` is 'ready' when the phone takes input, and `woke` is
+    False when it was already awake. It never enters a passcode; a cloud
+    iPhone is set up without one. Cloud iPhones only."""
+    if not phone.supports("device.wake"):
+        raise transport.Unsupported("cloud iPhones only: wake() needs a cloud iPhone whose host can wake it. "
+                                    "A phone on the desk is unlocked by its owner")
+    return phone.send("device.wake")
+
+
 def back():
     """System Back. Unsupported on iPhone Mirroring — iOS has no Back button,
     and faking one with an edge swipe is indistinguishable from a real result.
@@ -534,6 +585,21 @@ def open_app(name):
     result = send("apps.launch", name=name)
     wait_stable()
     return result
+
+
+def open_url(url):
+    """Open an https link in the phone's browser; the link arrives whole, with
+    no typing and no clipboard. Cloud phones only for now."""
+    if not phone.supports("url.open"):
+        raise transport.Unsupported("cloud phones only for now: open_url needs a cloud phone whose host can open links")
+    return phone.send("url.open", url=url)
+
+
+def push_file(path):
+    """Send a file to the phone: it opens in the phone's browser under its own
+    name. Cloud phones only for now. Returns {filename, size, content_type, expires_at}."""
+    from . import transfer
+    return transfer.push_file(path, phone)
 
 
 def current_app():

@@ -1,6 +1,6 @@
 """Where phone-harness keeps what the user chose and what it learned.
 
-Two kinds of thing, kept apart because they live differently:
+Kept apart because they live differently:
 
   config   intent — the default platform, the adb binary, how often to poke
            a phone awake. Hand-editable, small, worth putting in dotfiles.
@@ -14,22 +14,30 @@ Two kinds of thing, kept apart because they live differently:
              ~/.local/state/phone-harness/cloud.json
              ~/.local/state/phone-harness/telemetry.json
              ~/.local/state/phone-harness/run/awake.pid
+  cache    the once-a-day update check: when it last looked, and the latest
+           version it saw.
+             ~/.cache/phone-harness/update.json
 
-XDG_CONFIG_HOME / XDG_STATE_HOME are honoured; PHONE_HARNESS_HOME moves both
-roots under one directory (tests, sandboxes).
+XDG_CONFIG_HOME / XDG_STATE_HOME / XDG_CACHE_HOME are honoured;
+PHONE_HARNESS_HOME moves all three roots under one directory (tests, sandboxes).
 
 One rule for every setting: explicit argument, else environment variable,
 else config file, else built-in default. A `.env` file at the repo root or
 in the agent workspace is read once at import and fills in environment
-variables that are not already set (the same as browser-harness): a place
-for per-machine overrides such as PHONE_HARNESS_CLOUD_API, never committed. `get("android.poke_every")` looks
-at PHONE_HARNESS_ANDROID_POKE_EVERY, then config.json, then DEFAULTS. Env
-vars are per-call overrides; nothing requires them.
+variables that are not already set: a place
+for per-machine overrides such as PHONE_HARNESS_CLOUD_API, never committed.
+Resolving that workspace creates it from the packaged defaults when the
+directory does not exist; an existing directory is not modified. An
+install keeps it under the home directory, not the install prefix.
+`get("android.poke_every")` looks at PHONE_HARNESS_ANDROID_POKE_EVERY, then
+config.json, then DEFAULTS. Env vars are per-call overrides; nothing
+requires them.
 
 Files are versioned, read forgivingly (a corrupt file is a warning and
 defaults, never a crash) and written atomically. Unknown keys survive a
 round trip. This module owns the disk; backends ask it.
 """
+import argparse
 import json
 import os
 import sys
@@ -44,8 +52,12 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 def _load_env_files():
     """KEY=value lines from <repo>/.env and <agent-workspace>/.env into the
     environment, without overriding what is already set. No dependency; a
-    `#` line is a comment, quotes around a value are stripped."""
-    workspace = Path(os.environ.get("PH_AGENT_WORKSPACE", _REPO_ROOT / "agent-workspace"))
+    `#` line is a comment, quotes around a value are stripped.
+
+    The workspace path is the same one the helpers use, so a missing
+    directory is seeded before its `.env` is read."""
+    from .workspace import agent_workspace
+    workspace = agent_workspace()
     for path in (_REPO_ROOT / ".env", workspace / ".env"):
         try:
             text = path.read_text(encoding="utf-8-sig")
@@ -63,16 +75,17 @@ _load_env_files()
 
 DEFAULTS = {
     "platform": "ios" if sys.platform == "darwin" else "android",   # iPhone needs a Mac
-    "telemetry": True,         # anonymous usage events; `config set telemetry false`
+    "telemetry": True,         # usage events; `config set telemetry false`
     "android": {
         "adb": "adb",          # the binary; a path if it is not on PATH
         "poke_every": 25,      # seconds between keep-awake pokes
         "mirror": True,        # open scrcpy during `android awake` if installed
     },
     "cloud": {
-        "minutes": 15,         # how long `cloud start` rents a phone for
+        "minutes": 15,         # how long `cloud start` keeps a phone for
         "max_minutes": 30,     # the most one `cloud start` may ask for
         "watch": True,         # `cloud start` opens the phone's live view in the browser
+        "phone": "",           # what a bare `cloud start` names: a catalog id or label; empty = the service's unnamed start
     },
     "ios": {
         "restore_clipboard": False,   # put the old clipboard back after a paste
@@ -105,6 +118,14 @@ def state_dir():
     return Path(base) / "phone-harness"
 
 
+def cache_dir():
+    home = os.environ.get("PHONE_HARNESS_HOME")
+    if home:
+        return Path(home) / "cache"
+    base = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+    return Path(base) / "phone-harness"
+
+
 def run_dir():
     return state_dir() / "run"
 
@@ -115,6 +136,7 @@ def paths():
             "devices": state_dir() / "devices.json",
             "cloud": state_dir() / "cloud.json",
             "telemetry": state_dir() / "telemetry.json",
+            "update": cache_dir() / "update.json",
             "run": run_dir()}
 
 
@@ -153,6 +175,16 @@ def save(data):
     _write(paths()["config"], data)
 
 
+def config_unreadable():
+    """config.json exists and cannot be read, so what it says is unknown."""
+    try:
+        return not isinstance(json.loads(paths()["config"].read_text()), dict)
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return True
+
+
 # --- settings ----------------------------------------------------------------
 
 def _dig(d, key):
@@ -189,6 +221,8 @@ def lookup(key, default=None):
             return _coerce(os.environ[name], built_in), f"env:{name}"
     v = _dig(load(), key)
     if v is not None:
+        if isinstance(built_in, bool) and isinstance(v, str):
+            v = _coerce(v, built_in)
         return v, "file"
     if built_in is not None:
         return built_in, "default"
@@ -202,13 +236,17 @@ def get(key, default=None):
 def set(key, value):
     """Set a dotted key in config.json. Strings that look like JSON scalars
     ('true', '25') become that value, so the CLI can pass text through."""
+    built_in = _dig(DEFAULTS, key)
     if isinstance(value, str):
-        try:
-            parsed = json.loads(value)
-            if isinstance(parsed, (bool, int, float)) or parsed is None:
-                value = parsed
-        except ValueError:
-            pass
+        if isinstance(built_in, bool):
+            value = _coerce(value, built_in)
+        else:
+            try:
+                parsed = json.loads(value)
+                if isinstance(parsed, (bool, int, float)) or parsed is None:
+                    value = parsed
+            except ValueError:
+                pass
     data = load()
     d = data
     parts = key.split(".")
@@ -280,8 +318,9 @@ def save_devices_of(kind, section):
 # --- telemetry (state) -------------------------------------------------------
 
 def install_id():
-    """A random id minted once per machine, so runs can be counted without
-    knowing who ran them. Delete the file to get a new one."""
+    """A random id minted once per machine: telemetry's distinct_id. Signing
+    in to the cloud links it to the account (telemetry.link_user). Delete the
+    file to get a new one."""
     import uuid
     p = paths()["telemetry"]
     data = _read(p, {})
@@ -289,6 +328,23 @@ def install_id():
         data["install_id"] = str(uuid.uuid4())
         _write(p, data)
     return data["install_id"]
+
+
+def telemetry_user():
+    """The uid of the cloud account this install's telemetry is linked to, or None."""
+    uid = _read(paths()["telemetry"], {}).get("user_id")
+    return uid if isinstance(uid, str) and uid else None
+
+
+def set_telemetry_user(uid):
+    """Link telemetry to the cloud account `uid`; None unlinks it (sign-out)."""
+    p = paths()["telemetry"]
+    data = _read(p, {})
+    if uid:
+        data["user_id"] = uid
+    elif data.pop("user_id", None) is None:
+        return
+    _write(p, data)
 
 
 # --- CLI (phone-harness config ...) -----------------------------------------
@@ -302,9 +358,33 @@ CLI_USAGE = """Usage:
 """
 
 
+def _config_parser():
+    from .term import Parser
+    parser = Parser(
+        prog="phone-harness config",
+        description=CLI_USAGE.strip("\n"),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sub = parser.add_subparsers(dest="cmd", required=False, metavar="{get,set,unset,path}")
+    get = sub.add_parser("get", help="print one setting",
+                         description="Print one setting as JSON.")
+    get.add_argument("key", metavar="KEY", help="setting name")
+    setp = sub.add_parser("set", help="set one setting",
+                          description="Set one setting. platform must be ios or android.")
+    setp.add_argument("key", metavar="KEY", help="setting name")
+    setp.add_argument("value", metavar="VALUE", help="new value")
+    unset = sub.add_parser("unset", help="remove one setting",
+                           description="Remove one setting from the config file.")
+    unset.add_argument("key", metavar="KEY", help="setting name")
+    path = sub.add_parser("path", help="where the files live",
+                          description="Print where the config, state, and cache files live.")
+    path.add_argument("extra", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
+    return parser
+
+
 def cli(args):
-    cmd = args[0] if args else None
-    if cmd is None:
+    ns = _config_parser().parse_args(list(args))
+    if ns.cmd is None:
         for key in known_keys():
             value, source = lookup(key)
             print(f"{key:<22} {json.dumps(value):<10} ({source})")
@@ -312,21 +392,21 @@ def cli(args):
             if k != "version" and not isinstance(v, dict) and k not in known_keys():
                 print(f"{k:<22} {json.dumps(v):<10} (file, unknown key)")
         return 0
-    if cmd == "get" and len(args) == 2:
-        value, source = lookup(args[1])
-        print(json.dumps(value) if source != "unset" else f"{args[1]}: unset")
+    if ns.cmd == "get":
+        value, source = lookup(ns.key)
+        print(json.dumps(value) if source != "unset" else f"{ns.key}: unset")
         return 0 if source != "unset" else 1
-    if cmd == "set" and len(args) == 3:
-        if args[1] == "platform" and args[2] not in ("ios", "android"):
+    if ns.cmd == "set":
+        if ns.key == "platform" and ns.value not in ("ios", "android"):
             print("platform must be ios or android"); return 2
-        v = set(args[1], args[2])
-        print(f"{args[1]} = {json.dumps(v)}")
+        v = set(ns.key, ns.value)
+        print(f"{ns.key} = {json.dumps(v)}")
         return 0
-    if cmd == "unset" and len(args) == 2:
-        unset(args[1]); print(f"{args[1]} unset"); return 0
-    if cmd == "path":
-        for k, v in paths().items():
-            print(f"{k:<8} {v}")
-        return 0
-    print(CLI_USAGE)
-    return 2
+    if ns.cmd == "unset":
+        unset(ns.key); print(f"{ns.key} unset"); return 0
+    bad = [w for w in ns.extra if str(w).startswith("-")]
+    if bad:
+        _config_parser().error("unrecognized arguments: " + " ".join(bad))
+    for k, v in paths().items():
+        print(f"{k:<8} {v}")
+    return 0
