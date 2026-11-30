@@ -182,8 +182,9 @@ class HelpAndFlags(unittest.TestCase):
     def test_a_script_on_stdin_is_still_a_script(self):
         home = Path(self.id().replace(".", "_"))
         # Keep the script off the checkout's workspace and the real home.
-        env = {"PHONE_HARNESS_HOME": str(Path("/tmp") / home),
-               "PH_AGENT_WORKSPACE": str(Path("/tmp") / home / "ws"),
+        tmp = Path(tempfile.gettempdir())
+        env = {"PHONE_HARNESS_HOME": str(tmp / home),
+               "PH_AGENT_WORKSPACE": str(tmp / home / "ws"),
                "PHONE_HARNESS_PLATFORM": "android"}
         got = _run(stdin="print(6 * 7)\n", env=env)
         self.assertEqual(got.returncode, 0, got.stderr)
@@ -191,7 +192,7 @@ class HelpAndFlags(unittest.TestCase):
         self.assertNotIn("unrecognized arguments", got.stderr)
 
     def test_integration_scripts_do_not_receive_host_modules_or_path(self):
-        home = Path("/tmp") / "ph-hermes-globals"
+        home = Path(tempfile.gettempdir()) / "ph-hermes-globals"
         script = (
             "names = set(globals())\n"
             "for key in ('Path', 'importlib', 'transport', 'hashlib', 'time',\n"
@@ -406,7 +407,7 @@ class TopLevel(unittest.TestCase):
         self.assertNotIn("--doctor", options)
 
     def test_session_before_the_subcommand_still_pins_the_phone(self):
-        home = Path("/tmp") / "ph-session-place"
+        home = Path(tempfile.gettempdir()) / "ph-session-place"
         env = {"PHONE_HARNESS_HOME": str(home),
                "PH_AGENT_WORKSPACE": str(home / "ws"),
                "PHONE_HARNESS_PLATFORM": "android"}
@@ -448,7 +449,7 @@ class TopLevel(unittest.TestCase):
         self.assertNotIn("all clear", help_out.stdout)
 
     def test_config_set_output_is_unchanged(self):
-        home = Path("/tmp") / "ph-config-cli"
+        home = Path(tempfile.gettempdir()) / "ph-config-cli"
         env = {"PHONE_HARNESS_HOME": str(home)}
         bad = _run("config", "set", "platform", "nope", env=env)
         self.assertEqual(bad.returncode, 2)
