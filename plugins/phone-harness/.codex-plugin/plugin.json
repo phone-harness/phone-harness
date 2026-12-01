@@ -1,0 +1,44 @@
+{
+  "name": "phone-harness",
+  "version": "0.3.3",
+  "description": "Let an agent drive a real phone: iPhone via macOS iPhone Mirroring, Android over adb, or Phone Harness Cloud phones over adb/HTTPS.",
+  "author": {
+    "name": "phone-harness",
+    "url": "https://github.com/phone-harness"
+  },
+  "homepage": "https://phone-harness.com",
+  "repository": "https://github.com/phone-harness/phone-harness",
+  "license": "MIT",
+  "keywords": [
+    "phone",
+    "iphone",
+    "android",
+    "adb",
+    "automation",
+    "agent",
+    "iphone-mirroring",
+    "cloud-phone",
+    "mobile"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Phone Harness",
+    "shortDescription": "Agents control a real phone",
+    "longDescription": "phone-harness gives coding agents the same helpers for every phone: open apps, tap, type, swipe, scroll, and read on-screen text. Drive a personal iPhone through the Mac's iPhone Mirroring window, a desk Android over adb (USB or Wi-Fi), or a Phone Harness Cloud Android/iPhone. Install the CLI with uv on Python 3.12, run phone-harness doctor, then use the helpers from phone-harness scripts. Cloud phones need phone-harness cloud login; optional MCP lives at https://mcp.phone-harness.com/mcp (separate project). No jailbreak, no Xcode, nothing installed on the phone.",
+    "developerName": "phone-harness",
+    "category": "Productivity",
+    "capabilities": [
+      "Control phones",
+      "Read screens",
+      "Tap and type"
+    ],
+    "defaultPrompt": [
+      "Install phone-harness and walk me through connecting my phone.",
+      "Open Notes on my phone and type a short reminder.",
+      "Start a cloud Android and show me what is on screen."
+    ],
+    "websiteURL": "https://phone-harness.com",
+    "supportURL": "https://github.com/phone-harness/phone-harness/issues",
+    "logo": "./assets/logo.png"
+  }
+}
