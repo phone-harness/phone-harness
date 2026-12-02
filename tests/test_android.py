@@ -1,4 +1,5 @@
 """Android backend behaviour that needs no phone: the commands it would send."""
+import base64
 import os
 import sys
 import unittest
@@ -8,15 +9,17 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from phone_harness import android as android_mod  # noqa: E402
 from phone_harness.android import Android, TreeUnavailable  # noqa: E402
+from phone_harness.transport import Unsupported  # noqa: E402
 
 
 class Recorded(Android):
     """An Android whose adb shell is a list."""
 
-    def __init__(self, installed=(), fail_motionevent=False, dumps=()):
+    def __init__(self, installed=(), fail_motionevent=False, dumps=(), ime=""):
         super().__init__()
         self.sent, self.installed, self.fail_motionevent = [], list(installed), fail_motionevent
         self.dumps, self.dump_calls, self.shots = list(dumps), 0, 0
+        self.ime = ime
         self._bounds = {"x": 0, "y": 0, "w": 720, "h": 1280, "id": "fake"}
         self._resolved = True
 
@@ -49,6 +52,8 @@ class Recorded(Android):
             raise RuntimeError("Error: Unknown command: motionevent")
         if cmd.startswith("pm list packages"):
             return "\n".join(f"package:{p}" for p in self.installed)
+        if cmd.startswith("settings get secure default_input_method"):
+            return self.ime
         if cmd.startswith("cmd package resolve-activity"):
             return f"priority=0\n{cmd.split()[-1]}/.Main"
         return ""
@@ -255,6 +260,57 @@ class ResolvePrimary(unittest.TestCase):
             phone._session_state()
         self.assertIn("unreachable", str(cm.exception))
         self.assertNotIn("no-adb", str(cm.exception))
+
+
+class Typing(unittest.TestCase):
+    def test_ascii_still_goes_through_input_text(self):
+        phone = Recorded()
+        phone._input_text("hello world\nabc")
+        self.assertEqual(phone.sent, [
+            "input text hello%sworld",
+            "input keyevent KEYCODE_ENTER",
+            "input text abc",
+        ])
+
+    def test_backspace_stays_a_keyevent(self):
+        phone = Recorded()
+        phone._input_text("ab\bcd")
+        self.assertEqual(phone.sent, ["input text ab", "input keyevent KEYCODE_DEL", "input text cd"])
+
+    def test_korean_is_sent_whole_through_the_helper_ime(self):
+        phone = Recorded(ime="com.android.adbkeyboard/.AdbIME")
+        phone._input_text("한글테스트")
+        self.assertEqual(phone.sent, [
+            "settings get secure default_input_method",
+            "am broadcast -a ADB_INPUT_B64 --es msg "
+            + base64.b64encode("한글테스트".encode("utf-8")).decode("ascii"),
+        ])
+
+    def test_emoji_and_chinese_go_the_same_way(self):
+        phone = Recorded(ime="com.android.adbkeyboard/.AdbIME")
+        phone._input_text("你好 🙂")
+        self.assertEqual(len(phone.sent), 2)
+        self.assertTrue(phone.sent[1].startswith("am broadcast -a ADB_INPUT_B64"))
+
+    def test_the_text_is_base64_so_quoting_cannot_change_it(self):
+        phone = Recorded(ime="com.android.adbkeyboard/.AdbIME")
+        phone._input_text("'; rm -rf / #한")
+        sent = base64.b64decode(phone.sent[1].split()[-1].strip("'")).decode("utf-8")
+        self.assertEqual(sent, "'; rm -rf / #한")
+
+    def test_without_the_helper_ime_it_says_which_step_is_missing(self):
+        phone = Recorded(ime="com.google.android.inputmethod.latin/.LatinIME")
+        with self.assertRaises(Unsupported) as cm:
+            phone._input_text("한글")
+        self.assertIn("ADBKeyboard", str(cm.exception))
+        self.assertIn("ime set", str(cm.exception))
+        self.assertEqual(phone.sent, ["settings get secure default_input_method"])
+
+    def test_it_refuses_before_typing_anything(self):
+        phone = Recorded()
+        with self.assertRaises(Unsupported):
+            phone._input_text("hello 한글")
+        self.assertEqual(phone.sent, ["settings get secure default_input_method"])
 
 
 if __name__ == "__main__":
