@@ -105,14 +105,32 @@ def find_window():
     return send("screen.bounds")
 
 
+def _image_size(path):
+    """Pixel dimensions of a captured PNG without needing macOS frameworks."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(24)
+    except OSError:
+        raise RuntimeError(f"cannot read image {path}") from None
+    if len(head) >= 24 and head[:8] == b"\x89PNG\r\n\x1a\n" and head[12:16] == b"IHDR":
+        import struct
+        w, h = struct.unpack(">II", head[16:24])
+        if w > 0 and h > 0:
+            return w, h
+    try:
+        from . import ocr as _vision
+        return _vision.image_size(path)
+    except ImportError:
+        raise RuntimeError(f"cannot read image {path}") from None
+
+
 def screen_info():
     """{window, frontmost, img_px} — bounds, focus state, capture size.
 
     On iPhone Mirroring this still works when the session is blocked, as
     long as the mirroring window exists."""
-    from . import ocr as _vision
     path, win = send("screen.capture")
-    w, h = _vision.image_size(path)
+    w, h = _image_size(path)
     return {"window": win, "frontmost": bool(send("focus.probe")[0]),
             "img_px": [w, h]}
 
