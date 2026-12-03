@@ -68,8 +68,8 @@ That reaches the default phone. If it fails, use the sections below.
 - The default phone is `phone-harness config set platform ios|android`;
   `phone-harness config` shows every setting and where it came from;
   `PHONE_HARNESS_PLATFORM=android phone-harness …` overrides for one call.
-- `phone-harness --doctor` checks the default phone; `--doctor ios` or
-  `--doctor android` checks the other.
+- `phone-harness doctor` (or `phone-harness --doctor`) checks the default phone;
+  pass `ios` or `android` (e.g. `phone-harness doctor ios`) to check the other.
 - Re-run the skill registration after `phone-harness update` so the
   agent's copy matches the code. `phone-harness update` does the upgrade:
   `uv tool upgrade phone-harness` when this is a uv tool, `git pull
@@ -142,7 +142,7 @@ local check fails it also points at the cloud. Common ones:
   Connect / Mac Locked) — clear it on the Mac, lock the iPhone if it says in use.
 - **iPhone — taps do nothing**: Accessibility missing, or another window stole
   focus (helpers re-activate the window; check for a macOS prompt).
-- **iPhone — `--doctor` says pyobjc missing on an install that works**: it is
+- **iPhone — `phone-harness doctor` says pyobjc missing on an install that works**: it is
   running a different Python than the one that has pyobjc. Re-run the Fast
   Path command, or use the interpreter `pip install -e .` used in a checkout.
   Or `pip install pyobjc-framework-Quartz pyobjc-framework-Vision

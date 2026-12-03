@@ -437,7 +437,11 @@ class TopLevel(unittest.TestCase):
         with mock.patch("phone_harness.admin.run_doctor", return_value=0) as doctor:
             for argv, platform in ((["--doctor"], None),
                                    (["--doctor", "ios"], "ios"),
+                                   (["--doctor", "android"], "android"),
+                                   (["--doctor", "IOS"], "ios"),
                                    (["doctor", "android"], "android"),
+                                   (["doctor", "ios"], "ios"),
+                                   (["doctor", "ANDROID"], "android"),
                                    (["doctor"], None)):
                 with self.assertRaises(SystemExit) as caught:
                     run_main(argv)
@@ -446,6 +450,23 @@ class TopLevel(unittest.TestCase):
         help_out = _run("doctor", "--help")
         self.assertEqual(help_out.returncode, 0, help_out.stderr)
         self.assertNotIn("all clear", help_out.stdout)
+
+    def test_doctor_and_flag_reject_invalid_platform_and_extra_args(self):
+        with mock.patch("phone_harness.admin.run_doctor", return_value=0) as doctor:
+            for argv, snippet in ((["doctor", "bogus"], "platform must be ios or android"),
+                                  (["--doctor", "bogus"], "platform must be ios or android"),
+                                  (["doctor", "ios", "extra"], "unrecognized arguments: extra")):
+                err = io.StringIO()
+                with mock.patch("sys.stderr", err):
+                    with self.assertRaises(SystemExit) as caught:
+                        run_main(argv)
+                self.assertEqual(caught.exception.code, 2, argv)
+                self.assertIn(snippet, err.getvalue(), argv)
+                doctor.assert_not_called()
+
+        from phone_harness import admin
+        with self.assertRaises(ValueError):
+            admin.run_doctor("bogus")
 
     def test_config_set_output_is_unchanged(self):
         home = Path("/tmp") / "ph-config-cli"
