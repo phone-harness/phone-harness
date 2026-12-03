@@ -487,9 +487,18 @@ def _run(args):
     if ns.command == "doctor" or (ns.command is None and ns.doctor is not None):
         if ns.command == "doctor":
             _reject_dashed(subs["doctor"], ns.extra)
+            if ns.extra:
+                subs["doctor"].error("unrecognized arguments: " + " ".join(ns.extra))
             platform = ns.platform
+            err_parser = subs["doctor"]
         else:
             platform = ns.doctor or None
+            err_parser = parser
+        if platform is not None:
+            normalized = platform.lower()
+            if normalized not in ("ios", "android"):
+                err_parser.error(f"platform must be ios or android (got {platform!r})")
+            platform = normalized
         from .admin import run_doctor
         sys.exit(run_doctor(platform))
     if ns.command == "skill":
