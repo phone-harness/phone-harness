@@ -87,6 +87,9 @@ DEFAULTS = {
         "watch": True,         # `cloud start` opens the phone's live view in the browser
         "phone": "",           # what a bare `cloud start` names: a catalog id or label; empty = the service's unnamed start
     },
+    "ocr": {
+        "languages": "",       # Vision OCR languages, e.g. "ja-JP,en-US"; empty = Vision's default (English)
+    },
     "ios": {
         "restore_clipboard": False,   # put the old clipboard back after a paste
         "paste_settle": 2.0,          # ...after this many seconds, if so

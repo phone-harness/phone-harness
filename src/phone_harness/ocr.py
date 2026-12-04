@@ -7,6 +7,8 @@ import Quartz
 import Vision
 from Foundation import NSURL
 
+from . import config
+
 
 def image_size(path):
     src = Quartz.CGImageSourceCreateWithURL(NSURL.fileURLWithPath_(path), None)
@@ -14,6 +16,14 @@ def image_size(path):
         raise RuntimeError(f"cannot read image {path}")
     props = Quartz.CGImageSourceCopyPropertiesAtIndex(src, 0, None)
     return int(props["PixelWidth"]), int(props["PixelHeight"])
+
+
+def recognition_languages():
+    """BCP 47 codes for Vision, in priority order, from `ocr.languages`
+    (comma separated, e.g. "ja-JP,en-US"). Empty means Vision's default,
+    which recognizes English only."""
+    raw = str(config.get("ocr.languages") or "")
+    return [lang.strip() for lang in raw.split(",") if lang.strip()]
 
 
 def recognize(path, window):
@@ -27,6 +37,9 @@ def recognize(path, window):
         NSURL.fileURLWithPath_(path), None)
     request = Vision.VNRecognizeTextRequest.alloc().init()
     request.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
+    languages = recognition_languages()
+    if languages:
+        request.setRecognitionLanguages_(languages)
     ok, err = handler.performRequests_error_([request], None)
     if not ok:
         raise RuntimeError(f"Vision OCR failed: {err}")

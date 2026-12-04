@@ -131,6 +131,8 @@ Every phone sits behind the same helpers, so a script written for one runs on th
 
 `phone-harness config set platform ios|android` picks the default phone. `phone-harness update` upgrades the CLI, and it prints one line when a new version is out (`PHONE_HARNESS_NO_UPDATE_CHECK=1` silences it).
 
+Vision OCR reads English by default. For a phone in another language, `phone-harness config set ocr.languages ja-JP,en-US` (or `PHONE_HARNESS_OCR_LANGUAGES`) passes those languages to Vision, in priority order.
+
 ## Limits
 
 - Unlocking the iPhone pauses mirroring; a PIN-locked Android needs the user.
