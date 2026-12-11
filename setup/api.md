@@ -54,25 +54,42 @@ That route serves the screen, input, navigation and app ops, `device.wake` and
 `url.open`. It answers a locked phone with 502 and no code, so there send
 `device.wake` when an op fails and the screen shows the lock screen.
 
-A cloud iPhone that Phone Harness has switched iMessage on for sends and
-reads iMessages: text only, one recipient (a phone number or an email
-address), and no SMS. Phone Harness also puts on the phone what it needs
-(the shortcuts PH Send, PH Setup and PH Receive, and the Messages automation
-PH Hook); nobody builds them. These routes take the API key, and `ID` is the
-iPhone's `id` from `GET /me`. Setup and a send need a session running on that
-iPhone; status and reading do not.
+A cloud iPhone sends and reads iMessages once Phone Harness has switched
+iMessage on for it, which it does for each phone on request, free. Text only,
+one recipient (a phone number or an email address), and no SMS. Phone Harness
+also puts on the phone what it needs (the shortcuts PH Send, PH Setup and PH
+Receive, and the Messages automation PH Hook); nobody builds them. These
+routes take the API key, and `ID` is the iPhone's `id` from `GET /me`. Setup
+and a send need a session running on that iPhone; status, reading and a
+request do not.
 
 ```bash
+curl -s -H "$AUTH" -X POST -H 'Content-Type: application/json' -d '{"note":"order updates"}' \
+  $API/me/devices/ID/imessage/request                          # ask for iMessage on this phone; answers the status
 curl -s -H "$AUTH" $API/me/devices/ID/imessage                 # "state": ready, not_enabled, needs_setup, paused, unavailable
 curl -s -H "$AUTH" -X POST $API/me/devices/ID/imessage/setup   # once, before the first send; allow it 60 seconds
 curl -s -H "$AUTH" -H 'Content-Type: application/json' -H "Idempotency-Key: $(uuidgen)" \
-  -d '{"to":"+14155550123","text":"On my way","wait_seconds":8}' \
+  -d '{"to":"+14155550123","text":"On my way"}' \
   $API/me/devices/ID/imessage/messages                         # send one; answers the message
 curl -s -H "$AUTH" "$API/me/devices/ID/imessage/messages?direction=inbound&limit=20"   # replies, newest first
 curl -s -H "$AUTH" -X PUT -H 'Content-Type: application/json' \
   -d '{"webhook_url":"https://example.com/hooks/imessage"}' \
   $API/me/devices/ID/imessage                                  # POST every inbound message there
+curl -s -H "$AUTH" -X POST $API/me/devices/ID/imessage/webhook/test   # one signed test event, now
 ```
+
+The request route takes `{}` or `{"note":"..."}`, what iMessage is for, at
+most 500 characters. It answers 202 and the status when it made a request,
+and 200 and the same status when one was already pending, so asking again is
+safe. While a request is pending the status has `request`, `{requested_at,
+note}`, and its `state` stays `not_enabled`. It answers 409
+`imessage_already_enabled` when iMessage is on already, and 503
+`imessage_unavailable` when the service has iMessage closed. The status's
+`sender` says who recipients see a message come from:
+`{"kind":"number","number":"+1..."}` for a phone with an eSIM (`number` is
+null when the line's number cannot be read), and otherwise
+`{"kind":"apple_id"}`, the email address of the phone's Apple Account. Its
+`kind` is null while Phone Harness cannot read the phone's line.
 
 Setup takes about five seconds, and up to about half a minute when the phone
 does not answer or while it waits for somebody to answer a question iOS asks
@@ -82,25 +99,27 @@ which are Phone Harness's to put there.
 
 A send answers with a message, and its `status` says what became of it. Only
 `delivered` was seen to arrive: Messages showed Delivered under it within
-`wait_seconds` (0 to 30, default 8). `sent` reached Messages and its delivery
-was not seen. That is not a failure, and it may well have been delivered (a
-text the phone has sent before is `delivered` only when its delivery was seen
-happening during the wait, and the first send on a phone stays `sent` until
-iOS's one question is answered on it), so never send it again to make sure; it
-is not updated later. `failed` did not go, and `reason` says why. `unknown`
-may or may not have gone, so never send it again blindly: read
-`?direction=outbound` first. A waited send takes the phone's screen for a few
-seconds and leaves it on the Home Screen, so do not drive that phone until it
-answers; `"wait_seconds":0` answers at once and leaves the conversation on
-screen. The same `Idempotency-Key` with the same body answers with the first
-message and sends nothing, so repeat a request whose answer was lost under its
-key. While the first request is still going, the repeat answers `queued` or
-`sending`: that is the message as it stands, and not a failure.
+`wait_seconds` (0 to 30; left out, the service decides how long to watch).
+`sent` reached Messages and its delivery was not seen. That is not a failure,
+and it may well have been delivered (a text the phone has sent before is
+`delivered` only when its delivery was seen happening during the wait, and the
+first send on a phone stays `sent` until iOS's one question is answered on
+it), so never send it again to make sure; it is not updated later. `failed`
+did not go, and `reason` says why. `unknown` may or may not have gone, so
+never send it again blindly: read `?direction=outbound` first. A waited send
+takes the phone's screen for a few seconds and leaves it on the Home Screen,
+so do not drive that phone until it answers; `"wait_seconds":0` answers at
+once and leaves the conversation on screen. The same `Idempotency-Key` with
+the same body answers with the first message and sends nothing, so repeat a
+request whose answer was lost under its key. While the first request is still
+going, the repeat answers `queued` or `sending`: that is the message as it
+stands, and not a failure.
 
 A refusal is `{"error", "code"}` and sent nothing: 403
-`imessage_not_enabled` (Phone Harness switches iMessage on for a phone; only
-a send and setup are refused, while the status route answers `"state":
-"not_enabled"` and the history is an empty list), 409
+`imessage_not_enabled` (POST the request route, and Phone Harness switches
+iMessage on for the phone; a send, setup, any change to the settings but
+`{"webhook_url":null}` and a webhook test are refused, while the status route
+answers `"state": "not_enabled"` and the history is an empty list), 409
 `imessage_needs_setup` (POST the setup route, then send again), 409
 `no_session` (start a session on that iPhone first), 409 `imessage_paused`
 (five failed sends in a row pause a phone; `{"paused":false}` to the PUT
@@ -115,16 +134,33 @@ arrives only if its text holds a space, a Latin vowel or a digit, so a lone
 "k", an emoji or a picture by itself does not, and neither does text of any
 length in a language written without spaces, such as Chinese, Japanese or
 Thai, unless it holds one of those. One that arrives is in the list about 3
-seconds after it reaches the phone. A signing secret for the webhook
-(`whsec_...`) is in the answer to the PUT that makes it, and is shown that
-once.
+seconds after it reaches the phone. A one-time code holds digits, so it
+arrives. A signing secret for the webhook (`whsec_...`) is in the answer to
+the PUT that makes it, and is shown that once.
+
+To follow what arrives without a webhook, read
+`?direction=inbound&since=T` every few seconds, with `T` a few seconds before
+the newest `created_at` seen, skip the ids already seen, and follow
+`next_cursor` until it is null, so a burst is not cut short.
+`phone-harness cloud imessage list DEVICE --follow` does this, and so does
+the helper `wait_for_imessage`, which returns the first one that matches.
+
+Each webhook POST carries `Phone-Harness-Signature: t=<unix seconds>,v1=<hex>`,
+an HMAC-SHA256 with the signing secret of `"<t>."` and the raw body: compute
+it over the exact bytes, compare in constant time, and refuse a `t` more than
+300 seconds away. The event's `id` stays the same when it is sent again, so
+dedupe on it. The webhook test route sends one event now, signed the same
+way, with `"type":"webhook.test"`, `"test":true` and a made-up message, and
+answers `{delivered, http_status, code, duration_ms, event}`; `code` says why
+one was not delivered (`timeout`, `refused`, `tls`, ...). It answers 409
+`no_webhook` when the phone has no webhook.
 
 A running session sends with the op, on the control URL or on
 `$API/sessions/SID/op`, and neither takes an `Idempotency-Key`:
 
 ```bash
 curl -s -H "$C" -H 'Content-Type: application/json' \
-  -d '{"op":"imessage.send","kw":{"to":"+14155550123","text":"On my way","wait_seconds":8}}' $CONTROL_URL/op
+  -d '{"op":"imessage.send","kw":{"to":"+14155550123","text":"On my way"}}' $CONTROL_URL/op
 ```
 
 Reserve an iPhone the account does not have yet, with a $20 per phone refundable

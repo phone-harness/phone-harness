@@ -120,6 +120,27 @@ phone-harness cloud reservations cancel ID   # leave the queue; the deposit stil
 
 `--type` is `iphone` or `iphone-esim`, and `--plan` is `monthly` or `annual`. Reservations are for iPhones only (with or without eSIM). Cloud Android emulators are on the $20 plan and are not reserved. The plan starts when a phone is handed over; the deposit comes off its first bill and is then no longer refundable. An account can have five unpaid reservations an hour, and cancelling one does not free a place.
 
+A cloud iPhone can also send and receive iMessages: iMessage only, no SMS. Phone Harness switches it on for each phone on request, free. Recipients see a message come from the phone's number when it has an eSIM, and otherwise from its Apple Account's email address.
+
+```bash
+phone-harness cloud imessage request                  # ask for iMessage on the account's iPhone
+phone-harness cloud imessage setup                    # once it is on: pair the phone, once
+phone-harness cloud imessage send ios +14155550123 "On my way"
+phone-harness cloud imessage list                     # what it sent and received, newest first
+```
+
+`list --follow` polls for new messages and prints each once, as it arrives. With `--json`, stdout is JSON Lines and nothing else (notes and errors go to stderr), so a script can read the messages line by line:
+
+```python
+import json, subprocess
+
+follow = subprocess.Popen(["phone-harness", "cloud", "imessage", "list", "--follow", "--json"],
+                          stdout=subprocess.PIPE, text=True)
+for line in follow.stdout:              # one new message a line, as it arrives
+    message = json.loads(line)
+    print(message["from"], message["text"])
+```
+
 ## How it works
 
 Every phone sits behind the same helpers, so a script written for one runs on the others.

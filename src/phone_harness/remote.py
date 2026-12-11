@@ -222,14 +222,16 @@ class Remote(Backend):
     def _url_open(self, url):
         return self._op("url.open", timeout=60, url=url)
 
-    def _imessage_send(self, to, text, wait_seconds=8):
+    def _imessage_send(self, to, text, wait_seconds=None):
         # The service in front of the phone answers this one, and its 409s
         # are its own: no session, a paused phone, a busy one. So this does
         # not go through _op, which asks the phone its state after a 409 and
         # would call any of those a locked screen (see _locked). The answer
         # can take the whole wait, and the seconds the phone needs before it.
-        body = {"op": "imessage.send", "kw": {"to": to, "text": text, "wait_seconds": wait_seconds}}
-        answer = self._call("POST", "/op", body, timeout=wait_seconds + 45)
+        # With no wait given the service chooses one, 30 seconds at the most.
+        kw = {"to": to, "text": text, **({} if wait_seconds is None else {"wait_seconds": wait_seconds})}
+        answer = self._call("POST", "/op", {"op": "imessage.send", "kw": kw},
+                            timeout=(30 if wait_seconds is None else wait_seconds) + 45)
         return answer.get("result") if isinstance(answer, dict) else None
 
     def _session_refocus(self):
