@@ -406,6 +406,7 @@ phone-harness cloud imessage setup DEVICE      # once it is on, before the first
 phone-harness cloud imessage send DEVICE +14155550123 "On my way"
 phone-harness cloud imessage list DEVICE --inbound --limit 10    # replies, newest first
 phone-harness cloud imessage list DEVICE --follow                # each new inbound message as it arrives
+phone-harness cloud imessage watch DEVICE                        # the same, one line of JSON each, for a program
 phone-harness cloud imessage webhook DEVICE --url https://example.com/hooks/imessage
 phone-harness cloud imessage webhook test DEVICE                 # one signed test event, now
 ```
@@ -549,13 +550,17 @@ m = wait_for_imessage(pattern=r"\b\d{6}\b", since=asked)    # the first that mat
   when the call started counts, so a code that came first is missed. It
   raises at once when nothing can arrive on the phone (iMessage not switched
   on, or the phone not set up). `phone=` reads another iPhone by its catalog
-  id or label. From a shell, `phone-harness cloud imessage list DEVICE
-  --follow` polls the history and prints each new inbound message once,
-  oldest first, as it arrives, until Ctrl-C. With `--json`, stdout is JSON
-  Lines and nothing else, for a script to read line by line: one message a
-  line, whole as the API gave it, written out as it arrives, while notes and
-  errors go to stderr. `--direction both` adds what the phone sends, and
-  `--interval` is the seconds between reads (3, and at least 1).
+  id or label. From a shell, `phone-harness cloud imessage watch DEVICE`
+  prints each new inbound message once, oldest first, as it arrives, until
+  Ctrl-C or until what reads it goes away (`| head -n 1` waits for the next
+  one). Nothing has to be hosted: each read waits on the API until a message
+  arrives. stdout is JSON Lines and nothing else, for a script to read line
+  by line: one message a line, whole as the API gave it, written out as it
+  arrives, while notes and errors go to stderr. `watch` is `list --follow
+  --json`, and `phone-harness imessage ...` is short for `phone-harness
+  cloud imessage ...`. `--since` starts after a time, `--direction both`
+  adds what the phone sends, and `--interval` is the seconds between reads
+  when the API cannot wait for a message yet (3, and at least 1).
 - **Caps, for each phone.** 1,000 sends a day, 30 a minute to one recipient,
   25 new contacts a day and 10 an hour. A new contact is an address the phone
   has no message with. Over a cap the send answers `rate_limited`, with the

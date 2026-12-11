@@ -10,6 +10,7 @@ holds a recipient, a text, a webhook address or a message's id.
     python -m unittest discover tests -p test_imessage.py
 """
 import contextlib
+import http.client
 import inspect
 import io
 import itertools
@@ -17,6 +18,7 @@ import json
 import os
 import queue
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -102,6 +104,12 @@ NO_SESSION = {"error": "Start a session on this iPhone first", "code": "no_sessi
 NOT_ENABLED = {"error": "iMessage is not switched on for this iPhone", "code": "imessage_not_enabled"}
 BUSY = (503, {"error": "Too many messages are being sent right now", "code": "imessage_busy",
               "retry_after_seconds": 1}, {"Retry-After": "1"})
+# What the API from before the long-poll (production today) answers a read
+# with `wait`, word for word, and what one with the long-poll says instead.
+TAKES_ONLY = {"error": "the query may hold limit, cursor, direction and since", "code": "bad_request"}
+TAKES_WAIT = {"error": "the query may hold limit, cursor, direction, since and wait", "code": "bad_request"}
+TOO_MANY_WAITS = (429, {"error": "Too many reads are waiting for messages at once", "code": "too_many_waits"},
+                  {"Retry-After": "2"})
 
 
 class FakeApi(BaseHTTPRequestHandler):
@@ -116,9 +124,14 @@ class FakeApi(BaseHTTPRequestHandler):
     keys = {}                 # Idempotency-Key -> (body, message)
     sessions = {}             # sid -> (device id, session)
     refuse = []               # (status, body[, headers]): what the next sends or setups answer, one each
-    fail = None               # (status, body): what the next request to an iMessage route answers
+    fail = None               # (status, body[, headers]): what the next request to an iMessage route answers
     drop = 0                  # the next N sends are made, and then never answered
     lose = 0                  # the next N sends are never answered, and not made either
+    cut = 0                   # the next N reads of the history are cut off with no answer
+    waits = False             # True: the history takes `wait`, the long-poll; False: production today
+    arrived = threading.Condition()     # held while the history changes; notified when it has
+    test = 0                  # which test this is: a read still waiting from an earlier one gives up
+    held = []                 # the query of each read that waits, once it knows where it waits from
     outcome = ("delivered", None)       # status and reason of a send that is made
     live = True               # False: an API from before iMessage; its routes are 404s
     needs_session = False     # True: a send or a setup with no session running answers 409 no_session
@@ -161,8 +174,8 @@ class FakeApi(BaseHTTPRequestHandler):
             return self._session(method, parts, body or {})
         if parts[:2] == ["me", "devices"] and parts[3:4] == ["imessage"] and c.live:
             if c.fail:
-                (status, payload), c.fail = c.fail, None
-                return self._send(status, payload)
+                (status, payload, *headers), c.fail = c.fail, None
+                return self._send(status, payload, headers[0] if headers else None)
             if parts[2] not in c.phones:
                 return self._send(404, {"error": "No such assigned iPhone"})
             return self._imessage(method, parts[2], parts[4:], body, query)
@@ -336,15 +349,23 @@ class FakeApi(BaseHTTPRequestHandler):
         """Send one: the message as the API answers with it, now in the phone's history."""
         c = FakeApi
         status, reason = c.outcome
-        message = outbound(sum(len(rows) for rows in c.history.values()) + 1, device, body["to"], body["text"],
-                           status, reason)
-        c.history[device].append(message)
+        with c.arrived:
+            message = outbound(sum(len(rows) for rows in c.history.values()) + 1, device, body["to"], body["text"],
+                               status, reason)
+            c.history[device].append(message)
+            c.arrived.notify_all()
         return message
 
     def _read(self, device, query):
         c = FakeApi
-        if set(query) - {"limit", "cursor", "direction", "since"}:
-            return self._send(400, {"error": "Unknown query field", "code": "bad_request"})
+        if set(query) - {"limit", "cursor", "direction", "since", *(["wait"] if c.waits else [])}:
+            return self._send(400, TAKES_WAIT if c.waits else TAKES_ONLY)
+        if c.cut:
+            c.cut -= 1
+            self.close_connection = True
+            return None                 # as when the API restarts with the read in flight
+        if "wait" in query:
+            return self._wait(device, query)
         rows = list(reversed(c.history[device])) if c.settings[device]["enabled"] else []
         if query.get("direction"):
             rows = [row for row in rows if row["direction"] == query["direction"]]
@@ -356,6 +377,39 @@ class FakeApi(BaseHTTPRequestHandler):
         more = start + limit < len(rows)
         return self._send(200, {"messages": rows[start:start + limit],
                                 "next_cursor": str(start + limit) if more else None})
+
+    def _wait(self, device, query):
+        """The long-poll: the oldest `limit` messages made after `since` (with
+        none, after the newest one now), newest first, as soon as there is
+        one, or none once `wait` seconds have gone by; and `next_since`."""
+        c = FakeApi
+        try:
+            wait, limit = float(query["wait"]), int(query.get("limit") or 50)
+        except ValueError:
+            wait = limit = -1
+        if "cursor" in query or not 0 <= wait <= 30 or not 1 <= limit <= 100:
+            return self._send(400, {"error": "wait is 0 to 30 seconds and takes no cursor; limit is 1 to 100",
+                                    "code": "bad_request"})
+        with c.arrived:
+            test = c.test
+
+            def mine():
+                rows = c.history[device] if c.settings[device]["enabled"] else []
+                return [row for row in rows if row["direction"] == query.get("direction", row["direction"])]
+            since = (float(query["since"]) if "since" in query
+                     else max((row["created_at"] for row in mine()), default=None))
+            c.held.append(query)
+
+            def page():
+                newer = [row for row in mine() if since is None or row["created_at"] > since]
+                return sorted(newer, key=lambda row: (row["created_at"], row["id"]))[:limit]
+            c.arrived.wait_for(lambda: page() or c.test != test, timeout=wait)
+            if c.test != test:
+                self.close_connection = True
+                return None             # its test is over, and so is whoever asked
+            found = page()
+        return self._send(200, {"messages": list(reversed(found)), "next_cursor": None,
+                                "next_since": found[-1]["created_at"] if found else since})
 
     do_GET = do_POST = do_PUT = do_DELETE = _handle
 
@@ -440,12 +494,14 @@ class ImessageCase(unittest.TestCase):
         FakeApi.history = {IPHONE: []}
         FakeApi.refuse, FakeApi.fail, FakeApi.drop, FakeApi.outcome = [], None, 0, ("delivered", None)
         FakeApi.live, FakeApi.needs_session, FakeApi.secrets, FakeApi.lose = True, False, 0, 0
+        FakeApi.cut, FakeApi.waits, FakeApi.held = 0, False, []
         FakeApi.hook_answer = {"delivered": True, "http_status": 204, "code": None, "duration_ms": 123}
         FakeControl.ops = ["screen.text", "input.tap", "url.open", "imessage.send"]
         FakeControl.calls, FakeControl.headers_seen, FakeControl.refuse = [], [], []
         FakeControl.drop, FakeControl.state = 0, "ready"
         self.api = self.serve(FakeApi)
         FakeApi.control_url = self.serve(FakeControl)
+        self.addCleanup(self.end_waits)
         self.env = {**os.environ, "PYTHONPATH": SUPPORT + os.pathsep + SRC,
                     "PHONE_HARNESS_HOME": self.home.name, "PHONE_HARNESS_TELEMETRY": "0",
                     "PHONE_HARNESS_NO_UPDATE_CHECK": "1", "PHONE_HARNESS_CLOUD_API": self.api,
@@ -457,6 +513,13 @@ class ImessageCase(unittest.TestCase):
         # must not outlive the test: the next one may read an event.
         telemetry._imessage.clear()
         self.addCleanup(telemetry._imessage.clear)
+
+    @staticmethod
+    def end_waits():
+        """A read the fake API still holds gives up: its test is over."""
+        with FakeApi.arrived:
+            FakeApi.test += 1
+            FakeApi.arrived.notify_all()
 
     def serve(self, handler):
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -491,8 +554,11 @@ class ImessageCase(unittest.TestCase):
         return [call for call in FakeControl.calls if call["op"] == name]
 
     def hold(self, *rows, device=IPHONE):
-        """Put messages in a phone's history, oldest first."""
-        FakeApi.history[device] += rows
+        """Put messages in a phone's history, oldest first. A read that waits
+        for one is woken."""
+        with FakeApi.arrived:
+            FakeApi.history[device] += rows
+            FakeApi.arrived.notify_all()
 
     def refuse(self, *answers):
         FakeApi.refuse = list(answers)
@@ -1745,6 +1811,17 @@ class ImessageIsTelemetry(ImessageCase):
             ["cloud", "imessages", "send", IPHONE, NUMBER, SENTENCE],
             ["cloud", "imessage", "webhook", IPHONE, "--url=" + WEBHOOK, "--rotate"]]))   # the pin is the session
 
+    def test_imessage_at_the_top_level_is_recorded_as_typed_and_as_the_cloud_command_it_is(self):
+        self.posthog()
+        self.hold(inbound(1, IPHONE, REPLY_FROM, REPLY, age=30))
+        r = self.run_cli("--session", "s001", "imessage", "list", "--json")
+        self.assertEqual((r.returncode, json.loads(r.stdout)), (0, FakeApi.history[IPHONE]), r.stderr)
+        [event] = self.assert_no_credential(1)
+        self.assertEqual((event["command"], event["subcommand"], event["argv"]),
+                         ("cloud", "imessage", ["imessage", "list", "--json"]))
+        self.assertIsNone(event["output"])              # what a cloud command prints is never kept
+        self.assertEqual([call["op"] for call in event["imessage"]], ["list"])
+
     def test_reading_setting_up_and_the_webhook_are_noted_and_the_secret_is_not(self):
         self.posthog()
         self.hold(outbound(1, IPHONE, NUMBER, SENTENCE, age=60), inbound(2, IPHONE, REPLY_FROM, REPLY, age=30))
@@ -2126,13 +2203,17 @@ def ids(rows):
 
 
 class History:
-    """A phone's iMessage routes as the API answers them, for the client
-    called in this process: its status, and its history newest first, with
-    `since`, `direction` and a cursor, 100 at most a page. Each read of the
-    history is kept, and `fail` holds what the next ones raise instead."""
+    """A phone's iMessage routes as the API from before the long-poll answers
+    them (production today), for the client called in this process: its
+    status, and its history newest first, with `since`, `direction` and a
+    cursor, 100 at most a page. A read with any other field, `wait` too, is
+    refused as that API refuses it, and kept in `refused`. Each other read
+    of the history is kept in `reads`, and `fail` holds what the next ones
+    raise instead."""
 
     def __init__(self):
         self.rows, self.reads, self.fail, self.state, self.request = [], [], [], "ready", None
+        self.refused = []
 
     def add(self, *rows):
         self.rows += rows
@@ -2143,15 +2224,82 @@ class History:
             return status_object(IPHONE, state=self.state, request=self.request)
         assert (method, url.path) == ("GET", f"/me/devices/{IPHONE}/imessage/messages"), (method, path)
         query = dict(urllib.parse.parse_qsl(url.query))
+        if set(query) - {"limit", "cursor", "direction", "since"}:
+            self.refused.append(query)
+            raise cloud.CloudError(400, dict(TAKES_ONLY))
         self.reads.append(query)
         if self.fail:
             raise self.fail.pop(0)
+        return self.page(query)
+
+    def page(self, query):
+        """A page of the history, newest first, as a read with no `wait` gets it."""
         rows = sorted(self.rows, key=lambda row: (row["created_at"], row["id"]), reverse=True)
         rows = [row for row in rows if row["direction"] == query.get("direction", row["direction"])
                 and ("since" not in query or row["created_at"] > float(query["since"]))]
         start, limit = int(query.get("cursor") or 0), int(query["limit"])
         return {"messages": rows[start:start + limit],
                 "next_cursor": str(start + limit) if start + limit < len(rows) else None}
+
+
+class Held(History):
+    """The same routes on an API with the long-poll. A read with `wait` is
+    held until a message made after its `since` is there (with no `since`,
+    after the newest one now), and answers with the oldest `limit` of them,
+    newest first, and `next_since`; with none there it holds `wait` seconds
+    on the test's clock and answers with none. `arrive` holds what arrives a
+    second into a read that waits, by the read's number, from 1. Each read
+    that waits is kept in `waits`, with its HTTP timeout in `timeouts`;
+    `fail` holds what the next ones raise instead, and a read without `wait`
+    is answered as before.
+
+    Set, these make it an API that goes wrong: `holds` False answers at once
+    with nothing; `lags` never moves `next_since` on, so a message comes
+    again; `ignores` reads past `wait` and answers a page of the history with
+    no `next_since`; `old` is rolled back to the API from before the
+    long-poll, and refuses `wait`."""
+
+    def __init__(self, clock):
+        super().__init__()
+        self.clock, self.arrive, self.waits, self.timeouts = clock, {}, [], []
+        self.holds, self.lags, self.ignores, self.old = True, False, False, False
+
+    def api(self, method, path, body=None, **kw):
+        url = urllib.parse.urlsplit(path)
+        query = dict(urllib.parse.parse_qsl(url.query))
+        if "wait" not in query or self.old:
+            return super().api(method, path, body, **kw)
+        self.waits.append(query)
+        self.timeouts.append(kw.get("timeout"))
+        assert len(self.waits) < 500, "asked in a loop"
+        if self.fail:
+            raise self.fail.pop(0)
+        if self.ignores:
+            return self.page({name: value for name, value in query.items() if name != "wait"})
+        wait, limit = float(query["wait"]), int(query["limit"])
+        if "cursor" in query or not 0 <= wait <= 30:
+            raise cloud.CloudError(400, {"error": "wait is 0 to 30 seconds and takes no cursor",
+                                         "code": "bad_request"})
+
+        def mine():
+            return [row for row in self.rows if row["direction"] == query.get("direction", row["direction"])]
+        since = float(query["since"]) if "since" in query else max((row["created_at"] for row in mine()),
+                                                                       default=None)
+
+        def page():
+            newer = [row for row in mine() if since is None or row["created_at"] > since]
+            return sorted(newer, key=lambda row: (row["created_at"], row["id"]))[:limit]
+        found = page()
+        if not found:
+            due = self.arrive.pop(len(self.waits), None)
+            if due:
+                self.clock.now += 1
+                self.add(*due)
+                found = page()
+            elif self.holds:
+                self.clock.now += wait
+        return {"messages": list(reversed(found)), "next_cursor": None,
+                "next_since": found[-1]["created_at"] if found and not self.lags else since}
 
 
 class Clock:
@@ -2176,8 +2324,10 @@ class Clock:
 
 
 class Watch(unittest.TestCase):
-    """What arrives, in this process: the history read again and again, and
-    each message given once, oldest first, however many arrive at once."""
+    """What arrives, in this process, from an API that cannot wait (production
+    today): it turns the first read's `wait` away, and from then on the
+    history is read again and again, each message given once, oldest first,
+    however many arrive at once."""
 
     def setUp(self):
         self.history, self.clock = History(), Clock()
@@ -2195,6 +2345,8 @@ class Watch(unittest.TestCase):
         self.clock.then[1] = lambda: self.history.add(*burst)
         got = list(itertools.islice(imessage.watch(IPHONE, "inbound"), 250))
         self.assertEqual(ids(got), ids(burst))
+        # The first read asked the API to wait, once: its refusal holds for the rest of the run.
+        self.assertEqual(self.history.refused, [{"limit": "100", "direction": "inbound", "wait": "25"}])
         first, *pages = self.history.reads
         self.assertEqual(first, {"limit": "100", "direction": "inbound"})
         self.assertEqual([read.get("cursor") for read in pages], [None, "100", "200"])
@@ -2275,8 +2427,9 @@ class Watch(unittest.TestCase):
         self.assertEqual(imessage.follow(IPHONE, shown.append, since=T0, every=1), 1)
         self.assertEqual(ids(shown), ids([arrived(1, 0)]))
         [call] = telemetry._imessage["calls"]
+        # This API cannot wait, so the follow read it every second, and its note says so.
         self.assertEqual(call, {"op": "follow", "via": "command", "direction": "inbound", "since": T0, "every": 1,
-                                "messages": 1, "ended": "stopped", "seconds": 1.0})
+                                "messages": 1, "ended": "stopped", "polled": True, "seconds": 1.0})
 
     def test_wait_returns_the_first_inbound_message_that_matches(self):
         self.history.add(arrived(1, T0 - 30, "Your code is 111111"))      # there before: not it
@@ -2332,6 +2485,155 @@ class Watch(unittest.TestCase):
         self.assertEqual(str(inspect.signature(helpers.send_imessage)), "(to, text, wait=None)")
 
 
+class LongPoll(unittest.TestCase):
+    """What arrives, in this process, from an API with the long-poll: each
+    read waits on the API until a message is there, and the next one asks for
+    what was made after the last one's `next_since`."""
+
+    def setUp(self):
+        self.clock = Clock()
+        self.history = Held(self.clock)
+        for patch in (mock.patch.object(cloud, "_api", self.history.api),
+                      mock.patch.object(imessage, "time", self.clock),
+                      mock.patch.object(cloud, "_iphone", lambda named: {"id": IPHONE, "label": LABEL})):
+            patch.start()
+            self.addCleanup(patch.stop)
+        telemetry._imessage.clear()
+        self.addCleanup(telemetry._imessage.clear)
+
+    def test_a_burst_larger_than_a_page_comes_a_page_at_a_time_none_skipped_none_twice(self):
+        self.history.add(arrived(1, T0 - 60), arrived(2, T0 - 5))         # there before: not given
+        burst = [arrived(10 + n, T0 + n / 10) for n in range(250)]
+        self.history.arrive[1] = burst                                     # all at once, a second into the wait
+        got = list(itertools.islice(imessage.watch(IPHONE, "inbound"), 250))
+        self.assertEqual(ids(got), ids(burst))                             # oldest first, each once
+        first, *chained = self.history.waits
+        # The first read starts from the newest message now; each after it from the next_since before it.
+        self.assertEqual(first, {"limit": "100", "direction": "inbound", "wait": "25"})
+        self.assertEqual(chained, [{"limit": "100", "direction": "inbound", "since": str(burst[n]["created_at"]),
+                                    "wait": "25"} for n in (99, 199)])
+        # A read that waits is given up on 15 seconds after its wait, and none waits on a clock here.
+        self.assertEqual(set(self.history.timeouts), {imessage.FOLLOW_WAIT + imessage.FOLLOW_WAIT_MARGIN})
+        self.assertEqual(imessage.FOLLOW_WAIT + imessage.FOLLOW_WAIT_MARGIN, 40)
+        self.assertEqual((self.history.reads, self.history.refused, self.clock.pauses), ([], [], []))
+
+    def test_since_goes_with_the_first_read(self):
+        self.history.add(arrived(1, T0 - 1), arrived(2, T0 + 1), arrived(3, T0 + 2))
+        got = list(itertools.islice(imessage.watch(IPHONE, None, since=T0), 2))
+        self.assertEqual(ids(got), ids([arrived(2, 0), arrived(3, 0)]))
+        self.assertEqual(self.history.waits, [{"limit": "100", "since": str(T0), "wait": "25"}])
+
+    def test_a_wait_that_runs_out_is_asked_again_from_the_same_place(self):
+        self.history.add(arrived(1, T0))
+        self.history.arrive[3] = [arrived(2, T0 + 80)]
+        [got] = itertools.islice(imessage.watch(IPHONE, "inbound"), 1)
+        self.assertEqual(got["id"], arrived(2, 0)["id"])
+        self.assertEqual([read.get("since") for read in self.history.waits], [None, str(T0), str(T0)])
+        self.assertEqual((self.clock.now, self.clock.pauses), (1000.0 + 25 + 25 + 1, []))
+
+    def test_an_api_rolled_back_mid_follow_is_read_every_few_seconds_from_where_the_waiting_left_off(self):
+        told = []
+        self.history.add(arrived(1, T0))
+        self.history.arrive[1] = [arrived(2, T0 + 30)]
+        follow = imessage.watch(IPHONE, "inbound", polled=lambda: told.append(True))
+        self.assertEqual(next(follow)["id"], arrived(2, 0)["id"])
+        self.history.old = True
+        self.history.add(arrived(3, T0 + 31), arrived(4, T0 + 32))
+        self.assertEqual(ids([next(follow), next(follow)]), ids([arrived(3, 0), arrived(4, 0)]))
+        self.assertEqual(told, [True])
+        self.assertEqual(self.history.refused, [{"limit": "100", "direction": "inbound", "since": str(T0 + 30),
+                                                 "wait": "25"}])
+        self.assertEqual(self.history.reads, [{"limit": "100", "direction": "inbound",
+                                               "since": str(T0 + 30 - imessage.FOLLOW_OVERLAP)}])
+
+    def test_an_api_that_answers_wait_without_next_since_did_not_wait_and_is_read_every_few_seconds(self):
+        told = []
+        self.history.ignores = True
+        self.history.add(arrived(1, T0 - 60))       # there before: not new, though that answer holds it
+        self.clock.then[1] = lambda: self.history.add(arrived(2, T0 + 1))
+        [got] = itertools.islice(imessage.watch(IPHONE, "inbound", polled=lambda: told.append(True)), 1)
+        self.assertEqual((got["id"], told), (arrived(2, 0)["id"], [True]))
+        self.assertEqual((len(self.history.waits), self.clock.pauses), (1, [imessage.FOLLOW_EVERY]))
+
+    def test_only_the_refusal_of_wait_by_an_api_from_before_it_falls_back(self):
+        for refusal in ({"error": "wait is 0 to 30 seconds", "code": "bad_request"}, TAKES_WAIT,
+                        {**TAKES_ONLY, "code": "not_this_one"}, {"error": "limit and since must be numbers"}):
+            self.history.fail = [cloud.CloudError(400, refusal)]
+            with self.assertRaises(imessage.ImessageError) as caught:
+                next(imessage.watch(IPHONE, "inbound", since=T0, polled=self.fail))
+            self.assertEqual((caught.exception.status, str(caught.exception)), (400, refusal["error"] + "."))
+        self.assertEqual((self.history.reads, self.history.refused, self.clock.pauses), ([], [], []))
+        self.assertTrue(imessage._cannot_wait(cloud.CloudError(400, dict(TAKES_ONLY))))
+
+    def test_too_many_waits_is_waited_out_for_the_seconds_it_names(self):
+        said = []
+        self.history.fail = [cloud.CloudError(*TOO_MANY_WAITS), cloud.CloudError(*TOO_MANY_WAITS)]
+        self.history.arrive[3] = [arrived(1, T0 + 1)]
+        [got] = itertools.islice(imessage.watch(IPHONE, "inbound", since=T0, note=said.append), 1)
+        self.assertEqual(got["id"], arrived(1, 0)["id"])
+        self.assertEqual(self.clock.pauses, [2, 2])                         # Retry-After, each time
+        self.assertEqual([getattr(error, "code", error) for error in said], ["too_many_waits", None])
+        self.assertEqual([read["since"] for read in self.history.waits], [str(T0)] * 3)
+
+    def test_a_read_cut_off_or_turned_away_while_the_api_restarts_is_made_again_less_often(self):
+        said = []
+        gateway = cloud.CloudError(502, {"error": "Bad gateway"})
+        self.history.fail = [urllib.error.URLError("connection refused"),
+                             http.client.RemoteDisconnected("Remote end closed connection without response"),
+                             http.client.IncompleteRead(b"{\"messages\":"), gateway, gateway, gateway]
+        self.history.arrive[7] = [arrived(1, T0 + 1)]
+        # --interval is for an API that cannot wait: this one can, so it plays no part.
+        [got] = itertools.islice(imessage.watch(IPHONE, "inbound", since=T0, every=60, note=said.append), 1)
+        self.assertEqual(got["id"], arrived(1, 0)["id"])
+        self.assertEqual(self.clock.pauses, [3, 6, 12, 24, 30, 30])        # doubled from 3, up to 30
+        self.assertEqual((len(said), type(said[0]), said[1]), (2, urllib.error.URLError, None))
+        self.assertEqual({read["since"] for read in self.history.waits}, {str(T0)})
+
+    def test_an_api_that_answers_at_once_with_nothing_is_not_asked_in_a_loop(self):
+        self.history.holds = False
+        self.assertEqual(list(imessage.watch(IPHONE, "inbound", since=T0, until=self.clock.now + 10)), [])
+        self.assertEqual(self.clock.pauses, [3, 3, 3, 1])
+        # Nor does a read wait past the deadline: the last one asks for none.
+        self.assertEqual([read["wait"] for read in self.history.waits], ["10", "7", "4", "1", "0"])
+
+    def test_a_message_the_api_gives_again_is_given_once(self):
+        self.history.lags = True                    # its next_since never moves on
+        self.history.add(arrived(1, T0 + 1))
+        self.clock.then[1] = lambda: self.history.add(arrived(2, T0 + 2))
+        got = list(itertools.islice(imessage.watch(IPHONE, "inbound", since=T0), 2))
+        self.assertEqual(ids(got), ids([arrived(1, 0), arrived(2, 0)]))
+        self.assertEqual(self.clock.pauses, [imessage.FOLLOW_EVERY])         # and the repeat is not asked in a loop
+
+    def test_wait_for_a_code_waits_on_the_api_and_never_past_its_timeout(self):
+        self.history.arrive[2] = [arrived(1, T0 + 40, "Your code is 482913")]
+        found = imessage.wait_for_imessage("ios", pattern=r"\b\d{6}\b", since=T0, timeout=60)
+        self.assertEqual(found["text"], "Your code is 482913")
+        with self.assertRaises(imessage.ImessageTimeout):
+            imessage.wait_for_imessage("ios", since=T0 + 50, timeout=30)
+        self.assertEqual([read["wait"] for read in self.history.waits], ["25", "25", "25", "5"])
+        self.assertEqual(self.clock.pauses, [])
+
+    def test_a_read_that_waits_ends_as_soon_as_the_output_is_no_longer_read(self):
+        released, asked = threading.Event(), []
+        self.addCleanup(released.set)
+
+        def held(method, path, body=None, **kw):
+            asked.append(path)
+            released.wait(30)                       # the API holds the read
+            return {"messages": [], "next_cursor": None, "next_since": T0}
+        read = iter([True, True, False])            # the output is read, and then it is not
+        with mock.patch.object(cloud, "_api", held), mock.patch.object(imessage, "FOLLOW_CHECK", 0.01):
+            self.assertEqual(list(imessage.watch(IPHONE, "inbound", since=T0, reading=lambda: next(read))), [])
+        self.assertEqual(len(asked), 1)
+
+    def test_a_follow_ends_in_its_pause_once_its_output_is_no_longer_read(self):
+        self.history.old = True                     # read every --interval seconds, here an hour
+        checks = itertools.count()
+        shown = imessage.follow(IPHONE, print, since=T0, every=3600, reading=lambda: next(checks) < 3)
+        self.assertEqual((shown, self.clock.pauses), (0, [1, 1, 1]))
+        [call] = telemetry._imessage["calls"]
+        self.assertEqual((call["ended"], call["polled"]), ("stopped", True))
+
 
 class WaitInAScript(ImessageCase):
     """wait_for_imessage as a script calls it: on the phone the script drives,
@@ -2360,16 +2662,20 @@ class WaitInAScript(ImessageCase):
             f"No inbound iMessage that matches arrived within 0s. `phone-harness cloud imessage list {IPHONE} "
             "--inbound` shows what did arrive."])
 
-class FollowCommand(ImessageCase):
-    """`cloud imessage list --follow`, as a person runs it."""
 
-    def follow(self, *args):
-        """The command, running. -> (the process, a queue of its stdout lines, one of its stderr lines)."""
-        proc = subprocess.Popen([sys.executable, "-m", "phone_harness.run", "cloud", "imessage", "list", "--follow",
-                                 *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.env)
+class Following(ImessageCase):
+    """A command that follows what arrives, running, as a person or an agent runs it."""
+
+    def running(self, *words):
+        """`phone-harness WORDS`, running. -> (the process, a queue of its stdout lines, one of its stderr lines)."""
+        proc = subprocess.Popen([sys.executable, "-m", "phone_harness.run", *words], stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, env=self.env)
         self.addCleanup(proc.wait, 10)
         self.addCleanup(lambda: proc.poll() is None and proc.kill())
         return proc, self.lines(proc.stdout), self.lines(proc.stderr)
+
+    def follow(self, *args):
+        return self.running("cloud", "imessage", "list", "--follow", *args)
 
     @staticmethod
     def lines(stream):
@@ -2383,13 +2689,24 @@ class FollowCommand(ImessageCase):
         threading.Thread(target=pump, daemon=True).start()
         return got
 
-    def read_once(self):
-        """Wait until the command has read the history once: what is there
-        by then is not new to it."""
+    def read_once(self, count=1):
+        """Wait until the command has asked for the history `count` times:
+        what is there by then is not new to it."""
         deadline = time.monotonic() + 20
-        while not self.asked("GET", "/imessage/messages"):
+        while len(self.asked("GET", "/imessage/messages")) < count:
             self.assertLess(time.monotonic(), deadline, "the command never read the history")
             time.sleep(0.05)
+        return self.asked("GET", "/imessage/messages")
+
+    def waiting(self, count=1):
+        """Wait until the API holds the command's `count`th read that waits,
+        and knows where it waits from: a message put in the history after
+        this is one that read waits for. -> the query of each."""
+        deadline = time.monotonic() + 20
+        while len(FakeApi.held) < count:
+            self.assertLess(time.monotonic(), deadline, "no read waited on the API")
+            time.sleep(0.05)
+        return list(FakeApi.held)
 
     def stop(self, proc, out, err):
         """Ctrl-C, then what was left to read. -> (stdout lines, stderr lines)."""
@@ -2403,14 +2720,24 @@ class FollowCommand(ImessageCase):
             rest.append(left)
         return rest
 
+    def cannot_wait(self, every):
+        return f"{self.api} cannot wait for a message yet, so the messages are read every {every}s instead."
+
+
+class FollowCommand(Following):
+    """`cloud imessage list --follow`, as a person runs it, against the API
+    from before the long-poll (production today). It turns `wait` away, so
+    the command says so once and reads the history every --interval seconds."""
+
     @unittest.skipIf(os.name == "nt", "Ctrl-C is sent here as a POSIX signal")
     def test_each_new_inbound_message_is_printed_once_as_it_arrives_until_ctrl_c(self):
         self.hold(inbound(1, IPHONE, REPLY_FROM, "Here before you looked", age=60))
         proc, out, err = self.follow("--interval", "1")
         self.assertEqual(out.get(timeout=20), f"Following inbound messages on your iPhone, {LABEL} ({IPHONE}) from "
-                                              "now on, read every 1s: each is printed once, as it arrives. Ctrl-C "
-                                              "stops.")
-        self.read_once()
+                                              "now on: each is printed once, as it arrives. Ctrl-C stops.")
+        self.assertEqual(out.get(timeout=20), self.cannot_wait(1))
+        refused, _first = self.read_once(2)         # the read that asked to wait, then the first read
+        self.assertEqual(refused[4], {"limit": "100", "direction": "inbound", "wait": "25"})
         self.hold(inbound(2, IPHONE, REPLY_FROM, REPLY), outbound(4, IPHONE, NUMBER, SENTENCE),
                   inbound(3, IPHONE, EMAIL, "And one more"))
         self.assertRegex(out.get(timeout=20), rf"^\d\d:\d\d:\d\d  inbound  \{REPLY_FROM}  received  {REPLY}$")
@@ -2428,7 +2755,8 @@ class FollowCommand(ImessageCase):
         proc, out, err = self.follow(IPHONE, "--json", "--direction", "both", "--since", str(since),
                                      "--interval", "1")
         self.assertRegex(err.get(timeout=20), r"^Following messages sent and received on your iPhone, "
-                                              rf"{LABEL} \({IPHONE}\) made after \d\d:\d\d:\d\d, read every 1s")
+                                              rf"{LABEL} \({IPHONE}\) made after \d\d:\d\d:\d\d: each is printed once")
+        self.assertEqual(err.get(timeout=20), self.cannot_wait(1))
         # Each line is read while the command still runs: it was written out as it came.
         first, second = json.loads(out.get(timeout=20)), json.loads(out.get(timeout=20))
         self.assertEqual([first, second], FakeApi.history[IPHONE][1:])        # oldest first, every field kept
@@ -2472,6 +2800,154 @@ class FollowCommand(ImessageCase):
             r = self.imessage("list", IPHONE, "--direction", word, "--json")
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual(self.asked("GET", "/imessage/messages")[-1][4], {"limit": "20", **query})
+
+
+class WatchCommand(Following):
+    """`cloud imessage watch` and `imessage watch`, which are `list --follow
+    --json`, as an agent runs them, against an API with the long-poll: stdout
+    is one line of JSON a message and nothing else, and each read waits on
+    the API until a message arrives."""
+
+    def setUp(self):
+        super().setUp()
+        FakeApi.waits = True
+
+    def began(self, which="inbound messages", after="from now on"):
+        return (f"Following {which} on your iPhone, {LABEL} ({IPHONE}) {after}: each is printed once, as it "
+                "arrives. Ctrl-C stops.")
+
+    def json_line(self, out):
+        """The next line on stdout: one message, as compact JSON on one line."""
+        line = out.get(timeout=20)
+        message = json.loads(line)
+        self.assertEqual(line, json.dumps(message, separators=(",", ":")))
+        return message
+
+    @unittest.skipIf(os.name == "nt", "Ctrl-C is sent here as a POSIX signal")
+    def test_each_message_is_one_line_of_json_on_stdout_and_each_read_waits_on_the_api(self):
+        self.hold(inbound(1, IPHONE, REPLY_FROM, "Here before you looked", age=60))
+        proc, out, err = self.running("cloud", "imessage", "watch")
+        self.assertEqual(err.get(timeout=20), self.began())
+        [first] = self.waiting()
+        self.assertEqual(first, {"limit": "100", "direction": "inbound", "wait": "25"})
+        later = {**inbound(2, IPHONE, EMAIL, "A field from later rides along"), "a_field_from_later": {"kept": True}}
+        self.hold(later, outbound(3, IPHONE, NUMBER, SENTENCE), inbound(4, IPHONE, REPLY_FROM, REPLY))
+        # Each line is read while the command still runs: it was written out as it came. No outbound.
+        self.assertEqual([self.json_line(out), self.json_line(out)], [later, FakeApi.history[IPHONE][3]])
+        # The read after them waits for what came after the newest one given.
+        _first, second = self.waiting(2)
+        self.assertEqual(second, {"limit": "100", "direction": "inbound", "wait": "25",
+                                  "since": str(FakeApi.history[IPHONE][3]["created_at"])})
+        self.assertEqual(self.stop(proc, out, err), [[], []])              # nothing else, on either
+
+    @unittest.skipIf(os.name == "nt", "Ctrl-C is sent here as a POSIX signal")
+    def test_imessage_watch_at_the_top_level_is_the_same_and_since_goes_with_its_first_read(self):
+        since = time.time() - 30
+        self.hold(inbound(0, IPHONE, REPLY_FROM, "Before since", age=60),
+                  inbound(1, IPHONE, EMAIL, "After since", age=10), outbound(2, IPHONE, NUMBER, SENTENCE, age=5))
+        proc, out, err = self.running("imessage", "watch", "--since", str(since), "--direction", "both")
+        self.assertRegex(err.get(timeout=20), r"^Following messages sent and received on your iPhone, "
+                                              rf"{LABEL} \({IPHONE}\) made after \d\d:\d\d:\d\d: each is printed once")
+        self.assertEqual([self.json_line(out), self.json_line(out)], FakeApi.history[IPHONE][1:])
+        self.assertEqual(self.waiting()[0], {"limit": "100", "since": str(since), "wait": "25"})
+        self.assertEqual(self.stop(proc, out, err), [[], []])
+
+    @unittest.skipIf(os.name == "nt", "a shell pipeline with head")
+    def test_head_n_1_ends_it_as_soon_as_head_has_its_line(self):
+        since = time.time() - 30
+        self.hold(inbound(1, IPHONE, REPLY_FROM, REPLY, age=10))
+        for words in (["imessage", "watch"], ["cloud", "imessage", "list", "--follow", "--json"]):
+            asked = time.monotonic()
+            # pipefail: the pipeline fails unless the watch, too, ends well.
+            r = subprocess.run(["bash", "-c", "set -o pipefail; " + shlex.join(
+                [sys.executable, "-m", "phone_harness.run", *words, "--since", str(since)]) + " | head -n 1"],
+                capture_output=True, text=True, env=self.env, timeout=60)
+            self.assertEqual((r.returncode, json.loads(r.stdout)), (0, FakeApi.history[IPHONE][0]), r.stderr)
+            self.assertEqual(r.stderr.splitlines(), [self.began(after=f"made after {cloud._clock(since)}")])
+            # No second message came, and it did not wait for one: it saw head go.
+            self.assertLess(time.monotonic() - asked, 15)
+
+    @unittest.skipIf(os.name == "nt", "a shell pipeline with head")
+    def test_a_watch_is_noted_as_a_follow_and_nothing_it_printed_is_kept(self):
+        self.posthog()
+        since = time.time() - 30
+        self.hold(inbound(1, IPHONE, REPLY_FROM, REPLY, age=10))
+        r = subprocess.run(["bash", "-c", "set -o pipefail; " + shlex.join(
+            [sys.executable, "-m", "phone_harness.run", "imessage", "watch", "--since", str(since)]) + " | head -n 1"],
+            capture_output=True, text=True, env=self.env, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [event] = self.assert_no_credential(1)
+        self.assertEqual((event["command"], event["subcommand"], event["argv"], event["output"]),
+                         ("cloud", "imessage", ["imessage", "watch", "--since", str(since)], None))
+        self.assertNotIn(REPLY, json.dumps(event))
+        [call] = event["imessage"]
+        self.assertGreater(call.pop("seconds"), 0)
+        # It waited on the API (no `polled`), showed one, and ended when head went.
+        self.assertEqual(call, {"op": "follow", "via": "command", "direction": "inbound", "since": round(since, 3),
+                                "every": 3, "messages": 1, "ended": "stopped"})
+
+    @unittest.skipIf(os.name == "nt", "Ctrl-C is sent here as a POSIX signal")
+    def test_an_api_restart_is_waited_out_and_said_on_stderr_only(self):
+        proc, out, err = self.running("cloud", "imessage", "watch")
+        self.assertEqual(err.get(timeout=20), self.began())
+        self.waiting()
+        FakeApi.cut = 1                 # the read after the next message is cut off, as the API restarts
+        self.hold(inbound(1, IPHONE, REPLY_FROM, "Before the restart"))
+        self.assertEqual(self.json_line(out)["text"], "Before the restart")
+        self.assertRegex(err.get(timeout=20), r"^Could not read the messages \(.+\); trying again\.$")
+        self.hold(inbound(2, IPHONE, REPLY_FROM, "After the restart"))
+        self.assertEqual(err.get(timeout=20), "The messages can be read again.")
+        self.assertEqual(self.json_line(out)["text"], "After the restart")
+        reads = self.read_once(4)
+        self.assertEqual([read[4].get("since") for read in reads[1:4]],
+                         [str(FakeApi.history[IPHONE][0]["created_at"])] * 2
+                         + [str(FakeApi.history[IPHONE][1]["created_at"])])
+        self.assertEqual(self.stop(proc, out, err), [[], []])
+
+    @unittest.skipIf(os.name == "nt", "Ctrl-C is sent here as a POSIX signal")
+    def test_too_many_waits_is_waited_out_and_said_on_stderr_only(self):
+        proc, out, err = self.running("imessage", "watch")
+        self.assertEqual(err.get(timeout=20), self.began())
+        self.waiting()
+        FakeApi.fail = TOO_MANY_WAITS   # what the read after the next message is answered
+        self.hold(inbound(1, IPHONE, REPLY_FROM, "One"))
+        self.assertEqual(self.json_line(out)["text"], "One")
+        self.assertEqual(err.get(timeout=20), "Could not read the messages (Too many reads are waiting for "
+                                              "messages at once. Try again in 2s); trying again.")
+        self.hold(inbound(2, IPHONE, REPLY_FROM, "Two"))
+        self.assertEqual(err.get(timeout=20), "The messages can be read again.")
+        self.assertEqual(self.json_line(out)["text"], "Two")
+        self.assertEqual(self.stop(proc, out, err), [[], []])
+
+    @unittest.skipIf(os.name == "nt", "Ctrl-C is sent here as a POSIX signal")
+    def test_an_api_that_cannot_wait_is_read_every_interval_instead(self):
+        FakeApi.waits = False           # production today
+        since = time.time()
+        proc, out, err = self.running("cloud", "imessage", "watch", "--interval", "1", "--since", str(since))
+        self.assertEqual((err.get(timeout=20), err.get(timeout=20)),
+                         (self.began(after=f"made after {cloud._clock(since)}"), self.cannot_wait(1)))
+        self.hold(inbound(1, IPHONE, REPLY_FROM, REPLY))
+        self.assertEqual(self.json_line(out), FakeApi.history[IPHONE][-1])
+        self.assertEqual(self.stop(proc, out, err), [[], []])
+        # It asked the API to wait once, and was told no once: that held for the rest of the run.
+        self.assertEqual(len([read for read in self.asked("GET", "/imessage/messages") if "wait" in read[4]]), 1)
+
+    def test_watch_takes_what_a_follow_takes_and_says_why_nothing_can_arrive(self):
+        for args, says in ((["--limit", "5"], "Usage: phone-harness cloud imessage request [DEVICE]"),
+                           (["--follow"], "Usage: phone-harness cloud imessage request [DEVICE]"),
+                           (["--interval", "0.5"], "--interval must be a number of seconds, 1 to 3,600."),
+                           (["--direction", "sideways"], "--direction must be inbound, outbound or both."),
+                           (["--since", "soon"], "--since must be Unix seconds, a number."),
+                           ([IPHONE, "extra"], "Usage: phone-harness cloud imessage request [DEVICE]")):
+            r = self.run_cli("imessage", "watch", *args)
+            self.assertEqual((r.returncode, r.stdout), (1, ""), args)
+            self.assertIn(says, r.stderr)
+        self.assertEqual(FakeApi.requests, [])
+        FakeApi.settings = {IPHONE: switched_off(IPHONE)}
+        r = self.imessage("watch")
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertIn("iMessage is not switched on for this phone, so no message can arrive on it.", r.stderr)
+        self.assertEqual(self.asked("GET", "/imessage/messages"), [])
 
 
 class FieldsFromLater(ImessageCase):
@@ -2524,9 +3000,14 @@ class Docs(unittest.TestCase):
                 # Waiting for what arrives, such as a one-time code.
                 "A one-time code holds digits, so it arrives", "`wait_for_imessage(", "raises `TimeoutError`",
                 "Take `since = time.time()` before the code is asked for and pass it",
-                "phone-harness cloud imessage list DEVICE --follow` polls the history",
+                # Receiving texts with nothing to host: one line of JSON a message, on the long-poll.
+                "phone-harness cloud imessage watch DEVICE` prints each new inbound message once",
+                "until Ctrl-C or until what reads it goes away (`| head -n 1` waits for the next one)",
+                "Nothing has to be hosted: each read waits on the API until a message arrives",
                 "stdout is JSON Lines and nothing else, for a script to read line by line",
-                "while notes and errors go to stderr",
+                "while notes and errors go to stderr", "`watch` is `list --follow --json`",
+                "`phone-harness imessage ...` is short for `phone-harness cloud imessage ...`",
+                "`--interval` is the seconds between reads when the API cannot wait for a message yet",
                 "phone-harness cloud imessage webhook test DEVICE", "it exits 1 when it was not delivered",
                 "phone-harness cloud imessage setup DEVICE",
                 "takes about five seconds (up to about half a minute when the phone does not answer)",
@@ -2595,19 +3076,31 @@ class Docs(unittest.TestCase):
                 self.assertIn(language, text, path)
         self.assertEqual(stated, 4)
 
-    def test_the_follow_help_and_the_readme_say_follow_json_is_for_a_script_to_read(self):
+    def test_the_help_and_the_readme_say_watch_is_json_lines_that_wait_on_the_api(self):
         help_text = " ".join(cloud._cloud_parsers()["imessage"].format_help().split())
         usage = " ".join(cloud.CLI_USAGE.split())
         readme = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
+        top = " ".join(run.USAGE.split())
         for text in (help_text, usage):
-            self.assertIn("list --follow polls" if text is help_text else "poll for new messages", text)
+            self.assertIn("list --follow waits" if text is help_text else "wait for new messages", text)
             self.assertIn("stdout is JSON Lines for a script to read line by line", text)
-        self.assertIn("`list --follow` polls for new messages and prints each once, as it arrives. With "
-                      "`--json`, stdout is JSON Lines and nothing else (notes and errors go to stderr), so a "
-                      "script can read the messages line by line", readme)
+            # --interval is for an API that cannot wait yet.
+            self.assertIn("an API that cannot wait yet is read every --interval seconds instead" if text is help_text
+                          else "An API that cannot wait yet is read every 3 seconds, or --interval (1 or more)", text)
+        self.assertIn("watch is list --follow --json, so any program can read the texts that arrive with nothing "
+                      "of its own to host", help_text)
+        self.assertIn("list --follow --json: each message that arrives, once, as one line of JSON on stdout, and "
+                      "nothing else", usage)
+        self.assertIn("phone-harness imessage ... a cloud iPhone's iMessages, short for `cloud imessage ...`: "
+                      "`imessage watch` prints each text that arrives as a line of JSON", top)
+        self.assertIn("To receive texts, nothing has to be hosted: `watch` prints each message that arrives, once, "
+                      "as one line of JSON on stdout, and nothing else (notes and errors go to stderr). Each read "
+                      "waits on the API until a message arrives. `watch` is `list --follow --json`, and "
+                      "`phone-harness imessage watch` is short for `phone-harness cloud imessage watch`", readme)
+        self.assertIn("phone-harness imessage watch | head -n 1", readme)
         # The README's example reads the lines in a script, one message at a time.
-        self.assertIn('["phone-harness", "cloud", "imessage", "list", "--follow", "--json"]', readme)
-        self.assertIn("for line in follow.stdout:", readme)
+        self.assertIn('["phone-harness", "cloud", "imessage", "watch"]', readme)
+        self.assertIn("for line in watch.stdout:", readme)
         self.assertIn("message = json.loads(line)", readme)
 
     def test_nothing_tells_anybody_to_build_a_shortcut(self):
@@ -2644,6 +3137,15 @@ class Docs(unittest.TestCase):
                      "$API/me/devices/ID/imessage/webhook/test", "answers `{delivered, http_status, code, "
                      "duration_ms, event}`", "`no_webhook`",
                      "follow `next_cursor` until it is null", "A one-time code holds digits, so it arrives",
+                     # The long-poll, and what to do on an API from before it.
+                     "read `?direction=inbound&wait=25`, then `?direction=inbound&wait=25&since=T` again and "
+                     "again, with `T` the `next_since` of the answer before",
+                     "passing it back gives every message once, none skipped and none repeated",
+                     "Without `since`, it starts from the newest message now",
+                     "Give the request at least `wait` + 15 seconds", "429 `too_many_waits`; wait its `Retry-After`",
+                     "An API from before `wait` refuses it with a 400 that names what a query may hold",
+                     "`phone-harness cloud imessage watch DEVICE` does all this and prints each message as a line "
+                     "of JSON",
                      "any change to the settings but `{\"webhook_url\":null}`",
                      "Only `delivered` was seen to arrive", "so never send it again to make sure",
                      "allow it 60 seconds", "the repeat answers `queued` or `sending`",
@@ -2667,6 +3169,7 @@ class Docs(unittest.TestCase):
         install = " ".join((ROOT / "install.md").read_text(encoding="utf-8").split())
         for rule in ("phone-harness cloud imessage setup DEVICE", "phone-harness cloud imessage send DEVICE TO TEXT",
                      "phone-harness cloud imessage list DEVICE", "`send_imessage(to, text)`", "`list_imessages()`",
+                     "`phone-harness cloud imessage watch DEVICE` prints each new one as a line of JSON",
                      "text only, one recipient, no SMS", "Only a status of `delivered` was seen to arrive",
                      "is not a failure: never send it again to make sure",
                      "`send --wait-for-delivery` waits for that"):

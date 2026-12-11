@@ -142,12 +142,24 @@ seconds after it reaches the phone. A one-time code holds digits, so it
 arrives. A signing secret for the webhook (`whsec_...`) is in the answer to
 the PUT that makes it, and is shown that once.
 
-To follow what arrives without a webhook, read
-`?direction=inbound&since=T` every few seconds, with `T` a few seconds before
-the newest `created_at` seen, skip the ids already seen, and follow
-`next_cursor` until it is null, so a burst is not cut short.
-`phone-harness cloud imessage list DEVICE --follow` does this, and so does
-the helper `wait_for_imessage`, which returns the first one that matches.
+To follow what arrives without a webhook, and with nothing to host, read
+`?direction=inbound&wait=25`, then `?direction=inbound&wait=25&since=T`
+again and again, with `T` the `next_since` of the answer before. A read
+with `wait` (0 to 30 seconds) answers as soon as a message newer than
+`since` is there, and otherwise after `wait` seconds with none. Its
+messages are the oldest after `since`, up to `limit`, newest first, and
+`next_since` is where the next read starts, so passing it back gives every
+message once, none skipped and none repeated. Without `since`, it starts
+from the newest message now. Give the request at least `wait` + 15 seconds
+before you give up on it. `cursor` does not go with `wait`. Too many reads
+waiting at once answer 429 `too_many_waits`; wait its `Retry-After`. An API
+from before `wait` refuses it with a 400 that names what a query may hold.
+Then read `?direction=inbound&since=T` every few seconds, with `T` a few
+seconds before the newest `created_at` seen, skip the ids already seen, and
+follow `next_cursor` until it is null, so a burst is not cut short.
+`phone-harness cloud imessage watch DEVICE` does all this and prints each
+message as a line of JSON. The helper `wait_for_imessage` reads the same
+way and returns the first one that matches.
 
 Each webhook POST carries `Phone-Harness-Signature: t=<unix seconds>,v1=<hex>`,
 an HMAC-SHA256 with the signing secret of `"<t>."` and the raw body: compute

@@ -99,8 +99,10 @@ That reaches the default phone. If it fails, use the sections below.
   only, one recipient, no SMS. Recipients see it come from the phone's number
   when it has an eSIM, and otherwise from its Apple Account's email address.
   `phone-harness cloud imessage list DEVICE` reads what the phone sent and
-  received (`--follow` prints each new message as it arrives), and `status`
-  and `webhook` (with `webhook test`) are beside them. In a script the
+  received (`--follow` prints each new message as it arrives), and
+  `phone-harness cloud imessage watch DEVICE` prints each new one as a line
+  of JSON, for any program to read with nothing to host. `status` and
+  `webhook` (with `webhook test`) are beside them. In a script the
   helpers are `send_imessage(to, text)`, `list_imessages()` and
   `wait_for_imessage()`, which waits for a one-time code or a reply. Only a
   status of `delivered` was seen to arrive, and `sent`, what a send answers

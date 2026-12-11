@@ -24,6 +24,8 @@ Commands:
   phone-harness skill       print the phone-harness skill text
   phone-harness android ... pair/connect/choose an Android phone
   phone-harness cloud ...   start a catalog phone: `cloud login`, `cloud ls`, `cloud start [PHONE]`
+  phone-harness imessage ...  a cloud iPhone's iMessages, short for `cloud imessage ...`:
+                              `imessage watch` prints each text that arrives as a line of JSON
   phone-harness config ...  settings: `config set platform android`
   phone-harness update      update this install: uv tool upgrade, git pull, or the pip command
 
@@ -170,6 +172,13 @@ def _telemetry_argv(args):
     return argv
 
 
+def _long_form(words):
+    """A command line as the command it is short for: `imessage ...` is
+    `cloud imessage ...`, so an agent that only reads texts can say
+    `phone-harness imessage watch`. Any other command line is as it is."""
+    return ["cloud", *words] if words[:1] == ["imessage"] else list(words)
+
+
 def _telemetry_command(args):
     if not args:
         return "script"
@@ -236,9 +245,12 @@ def main():
     _helper_call_count = 0
     start_time = time.monotonic()
     argv = _telemetry_argv(args)
-    command = _telemetry_command(argv)
+    # `imessage ...` is recorded as typed, as the `cloud` command it is: its
+    # output, like any cloud command's, is not kept.
+    named = _long_form(argv)
+    command = _telemetry_command(named)
     invocation = {"command": command, "argv": argv or None,
-                  "subcommand": argv[1] if command in _OWNED and len(argv) > 1 else None}
+                  "subcommand": named[1] if command in _OWNED and len(named) > 1 else None}
     task = None
     # A script's text is its task, pinned with `--session SID` or not.
     if command == "script" and not sys.stdin.isatty():
@@ -466,7 +478,7 @@ def _exec_script():
 
 
 def _run(args):
-    args = _take_session(list(args))
+    args = _long_form(_take_session(list(args)))
     if any(tok in {"-V", "--version"} for tok in args):
         print(_version_text())
         sys.exit(0)
