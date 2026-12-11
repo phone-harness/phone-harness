@@ -28,6 +28,7 @@ still "pixel-8". The first phone paired over Wi-Fi becomes the primary;
 everything.
 """
 import argparse
+import base64
 import importlib.util
 import os
 import re
@@ -54,6 +55,12 @@ _VISION = importlib.util.find_spec("Vision") is not None
 # ~10s for idle before refusing, so one refusal is expensive; asking again a
 # second later gets the same answer.
 _TREE_BUSY_FOR = 20
+
+# `input text` builds its keystrokes from KeyCharacterMap, which has none for
+# Korean, CJK or emoji, so the harness needs another way in for that text. The
+# ADBKeyboard IME takes a broadcast and types what it says. Optional: the user
+# installs it and selects it, because that changes their keyboard.
+_HELPER_IME = "com.android.adbkeyboard/"
 
 
 def _adb_bin():
@@ -493,7 +500,18 @@ class Android(Backend):
     def _input_text(self, s, delay=0.03, keystrokes=False):
         self._gate()
         """`input text` takes one ASCII token; newlines and backspaces become
-        keyevents, spaces become %s, and the rest is shell-quoted."""
+        keyevents, spaces become %s, and the rest is shell-quoted.
+
+        Text that is not ASCII cannot go that way: InputShellCommand.sendText
+        asks KeyCharacterMap for key events, gets none for Korean or CJK, and
+        dies on the null. It goes through the ADBKeyboard IME instead when
+        that is the phone's current keyboard, and is refused with the step
+        that is missing otherwise — a clear stop, not a Java stack halfway
+        through a script.
+        """
+        if not s.isascii():
+            self._input_text_ime(s)
+            return
         for i, line in enumerate(s.split("\n")):
             if i:
                 self._sh("input keyevent KEYCODE_ENTER")
@@ -502,6 +520,27 @@ class Android(Backend):
                     self._sh("input keyevent KEYCODE_DEL")
                 if chunk:
                     self._sh("input text " + shlex.quote(chunk.replace(" ", "%s")))
+
+    def _input_text_ime(self, s):
+        """Type what `input text` cannot, through the ADBKeyboard IME.
+
+        Base64, so neither quoting nor the shell's own encoding can change the
+        text on the way. The broadcast only reaches the focused field while
+        that IME holds the input connection: enabling it without selecting it
+        does nothing, so the current keyboard is the check that matters. Text
+        arrives whole, newlines included; \\b is not honoured on this path.
+        """
+        ime = self._sh("settings get secure default_input_method").strip()
+        if not ime.startswith(_HELPER_IME):
+            raise Unsupported(
+                "Android's `input text` types ASCII only; Korean, CJK and emoji "
+                "need the ADBKeyboard IME, which is not the current keyboard. "
+                "Install it, then:\n"
+                f"  adb shell ime enable {_HELPER_IME}.AdbIME\n"
+                f"  adb shell ime set {_HELPER_IME}.AdbIME\n"
+                "or send ASCII-only text.")
+        payload = base64.b64encode(s.encode("utf-8")).decode("ascii")
+        self._sh("am broadcast -a ADB_INPUT_B64 --es msg " + shlex.quote(payload))
 
     # --- navigation ---------------------------------------------------------
 

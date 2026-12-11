@@ -36,6 +36,11 @@ nothing in common — so the shared layer is this vocabulary instead.
         autocorrect and keyboard layout, a paste does not. Backends without a
         shared clipboard may only support keystrokes.
 
+        Non-ASCII text needs its own route. Android's `input text` builds key
+        events from KeyCharacterMap, which has none for Korean, CJK or emoji;
+        that text goes through the ADBKeyboard IME when it is the current
+        keyboard, and raises Unsupported naming that step when it is not.
+
         duration and steps stay in the vocabulary rather than being hidden. On
         iOS a fast short drag is a momentum flick and a slow one barely
         registers; over adb the same knob decides whether a list flings past
