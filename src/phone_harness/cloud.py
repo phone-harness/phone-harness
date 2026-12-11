@@ -24,7 +24,9 @@ import json
 import math
 import os
 import re
+import select
 import shutil
+import stat
 import sys
 import time
 import urllib.error
@@ -2286,7 +2288,8 @@ def _reservations(args):
 # to `list`: the API answers the first with the state `not_enabled` and the
 # second with an empty history, and each is printed as that. A send, a setup,
 # a webhook's address or secret and a test event are refused; removing a
-# webhook is not. `--follow` is refused too, as nothing can arrive.
+# webhook is not. `--follow` and `watch` are refused too, as nothing can
+# arrive.
 
 IMESSAGE_USAGE = (
     "Usage: phone-harness cloud imessage request [DEVICE] [--note TEXT] [--json]\n"
@@ -2296,15 +2299,20 @@ IMESSAGE_USAGE = (
     "                                         [--since UNIX_SECONDS] [--json]\n"
     "       phone-harness cloud imessage list [DEVICE] --follow [--direction inbound|outbound|both]\n"
     "                                         [--since UNIX_SECONDS] [--interval SECONDS] [--json]\n"
+    "       phone-harness cloud imessage watch [DEVICE] [--direction inbound|outbound|both]\n"
+    "                                          [--since UNIX_SECONDS] [--interval SECONDS]\n"
     "       phone-harness cloud imessage status [DEVICE] [--json]\n"
     "       phone-harness cloud imessage webhook [DEVICE] [--url URL | --clear | --rotate] [--json]\n"
     "       phone-harness cloud imessage webhook test [DEVICE] [--json]\n"
     "DEVICE is the iPhone's catalog id or label. Every command but send may leave it out when the\n"
-    "account has one iPhone.")
-# The flags each one takes, besides --json. `webhook test` takes none.
+    "account has one iPhone. watch is list --follow --json: one message a line on stdout, as JSON.\n"
+    "phone-harness imessage is short for phone-harness cloud imessage.")
+# The flags each one takes, besides --json. `webhook test` takes none. `watch`
+# is `list --follow --json`, so it takes what a follow takes.
 _IMESSAGE_FLAGS = {"request": {"--note"}, "setup": set(), "send": {"--wait-for-delivery"},
                    "list": {"--limit", "--inbound", "--outbound", "--direction", "--since", "--follow",
                             "--interval"},
+                   "watch": {"--inbound", "--outbound", "--direction", "--since", "--interval"},
                    "status": set(), "webhook": {"--url", "--clear", "--rotate"}}
 # The flags that take a value.
 _IMESSAGE_VALUES = ("--limit", "--since", "--url", "--note", "--interval", "--direction")
@@ -2490,7 +2498,8 @@ def _list_direction(given, follow):
 
 
 def _follow_every(client, given):
-    """--interval, the seconds between two reads of a --follow."""
+    """--interval, the seconds between two reads of a --follow when the API
+    cannot wait for a message. One that can is not read on a clock."""
     if "--interval" not in given:
         return client.FOLLOW_EVERY
     try:
@@ -2503,13 +2512,35 @@ def _follow_every(client, given):
     return int(every) if every.is_integer() else every
 
 
+def _still_read(stream):
+    """A test of whether anything still reads `stream`: False once the other
+    end of its pipe or socket has gone (`| head -n 1`), told without writing
+    to it. None when that cannot be told that way (a terminal, a file, or no
+    poll(), as on Windows); then the next write is what finds out."""
+    try:
+        fd = stream.fileno()
+        mode = os.fstat(fd).st_mode
+    except (AttributeError, OSError, ValueError):
+        return None
+    if not hasattr(select, "poll") or not (stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)):
+        return None
+    gone = select.POLLERR | select.POLLHUP | select.POLLNVAL
+
+    def reading():
+        poll = select.poll()
+        poll.register(fd, select.POLLOUT)
+        return not any(events & gone for _fd, events in poll.poll(0))
+    return reading
+
+
 def _imessage_follow(client, entry, direction, since, every, as_json):
-    """`cloud imessage list --follow`: it polls the history every `every`
-    seconds and shows each message that arrives, once, oldest first, until
-    Ctrl-C. With --json, stdout is JSON Lines and nothing else, for a script
-    to read line by line: each message is one line, whole as the API gave it,
-    written out as it arrives. What is said about the following goes to
-    stderr, and so does an error."""
+    """`cloud imessage list --follow`, and `watch`: each message that arrives,
+    once, oldest first, until Ctrl-C or until what reads the output goes away.
+    Each read waits on the API for a message; an API that cannot wait is read
+    every `every` seconds instead. With --json, stdout is JSON Lines and
+    nothing else, for a script to read line by line: each message is one
+    line, whole as the API gave it, written out as it arrives. What is said
+    about the following goes to stderr, and so does an error."""
     device = entry["id"]
     out = sys.stderr if as_json else sys.stdout          # --json keeps stdout for the messages
     which = {"inbound": "inbound messages", "outbound": "messages it sends",
@@ -2517,26 +2548,43 @@ def _imessage_follow(client, entry, direction, since, every, as_json):
     after = "from now on" if since is None else f"made after {_clock(since)}"
 
     def began():
-        print(term.note(f"Following {which} on {_iphone_words(entry.get('label'))} ({device}) {after}, read every "
-                        f"{every:g}s: each is printed once, as it arrives. Ctrl-C stops.", out),
+        print(term.note(f"Following {which} on {_iphone_words(entry.get('label'))} ({device}) {after}: each is "
+                        "printed once, as it arrives. Ctrl-C stops.", out),
               file=out, flush=True)
 
+    def polled():
+        print(term.note(f"{_target('API')} cannot wait for a message yet, so the messages are read every "
+                        f"{every:g}s instead.", out), file=out, flush=True)
+
     def show(message):
-        print(json.dumps(message) if as_json else _message_line(message), flush=True)
+        print(json.dumps(message, separators=(",", ":")) if as_json else _message_line(message), flush=True)
 
     def trouble(error):
         said = (f"Could not read the messages ({str(error).rstrip('.')}); trying again." if error else
                 "The messages can be read again.")
         print(term.note(said, sys.stderr), file=sys.stderr, flush=True)
 
-    client.follow(device, show, direction=direction, since=since, every=every, began=began, note=trouble)
+    reading = _still_read(sys.stdout)
+    client.follow(device, show, direction=direction, since=since, every=every, began=began, note=trouble,
+                  polled=polled, reading=reading)
     try:
         sys.stdout.flush()
+        gone = reading is not None and not reading()
     except BrokenPipeError:
+        gone = True
+    if gone:
         # What read the output has gone (`| head -n 1`), which ended the follow.
         # Python would say so as it exits, to nobody: let it write nowhere.
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
     return 0
+
+
+def _imessage_watch(client, rest, given, as_json):
+    """`cloud imessage watch`: `list --follow --json`. Each message that
+    arrives is one line of JSON on stdout, and nothing else is, so any
+    program can read what the phone receives line by line, with nothing of
+    its own to host."""
+    return _imessage_list(client, rest, {**given, "--follow": True}, True)
 
 
 def _imessage_list(client, rest, given, as_json):
@@ -2781,7 +2829,8 @@ def _imessage(args):
         if _flag(words, name):
             given[name] = True
     verbs = {"request": _imessage_request, "setup": _imessage_setup, "send": _imessage_send,
-             "list": _imessage_list, "status": _imessage_status, "webhook": _imessage_webhook}
+             "list": _imessage_list, "watch": _imessage_watch, "status": _imessage_status,
+             "webhook": _imessage_webhook}
     # A run of a command here notes its iMessage calls for its cli_event: the
     # client notes each call it makes, and a command that ends before it makes
     # one is noted here, with the word for why.
@@ -2878,13 +2927,21 @@ CLI_USAGE = """Usage:
                                                up a few seconds after it reaches the phone
   phone-harness cloud imessage list [DEVICE] --follow [--direction inbound|outbound|both]
                                     [--since UNIX_SECONDS] [--interval SECONDS]
-                                               poll for new messages and print each once, oldest
+                                               wait for new messages and print each once, oldest
                                                first, as it arrives, until Ctrl-C: inbound unless
-                                               --direction says otherwise. Reads every 3 seconds, or
-                                               --interval (1 or more). With --json, stdout is JSON
-                                               Lines for a script to read line by line: one message a
-                                               line, whole, written out as it arrives, and nothing
-                                               else; notes and errors go to stderr
+                                               --direction says otherwise. Each read waits on the API
+                                               until a message arrives. An API that cannot wait yet is
+                                               read every 3 seconds, or --interval (1 or more). With
+                                               --json, stdout is JSON Lines for a script to read line
+                                               by line: one message a line, whole, written out as it
+                                               arrives, and nothing else; notes and errors go to stderr
+  phone-harness cloud imessage watch [DEVICE] [--direction inbound|outbound|both]
+                                     [--since UNIX_SECONDS] [--interval SECONDS]
+                                               list --follow --json: each message that arrives, once,
+                                               as one line of JSON on stdout, and nothing else. Any
+                                               program can read it, with nothing of its own to host.
+                                               It ends at Ctrl-C, or when what reads it goes away
+                                               (| head -n 1). phone-harness imessage watch is the same
   phone-harness cloud imessage status [DEVICE] whether iMessage is on for the phone, or requested, whom
                                                recipients see it come from, its caps and its use
   phone-harness cloud imessage webhook [DEVICE] [--url URL | --clear | --rotate]
@@ -3068,11 +3125,15 @@ def _cloud_parsers():
         "starts with a dash goes after a bare --. "
         "setup and send start a session on the iPhone when none is running, and leave "
         "it running. list shows what the phone sent and received, newest first; a reply "
-        "is recorded a few seconds after it reaches the phone. list --follow polls "
-        "for new messages and prints each once, as it arrives, until Ctrl-C; with "
-        "--json, stdout is JSON Lines for a script to read line by line (one message "
-        "a line, written out as it arrives), and notes and errors go to stderr. "
-        "status says whether "
+        "is recorded a few seconds after it reaches the phone. list --follow waits "
+        "for new messages and prints each once, as it arrives, until Ctrl-C: each read "
+        "waits on the API until a message arrives, and an API that cannot wait yet is "
+        "read every --interval seconds instead. With --json, stdout is JSON Lines for "
+        "a script to read line by line (one message a line, written out as it "
+        "arrives), and notes and errors go to stderr. watch is list --follow --json, "
+        "so any program can read the texts that arrive with nothing of its own to "
+        "host; it ends at Ctrl-C, or when what reads it goes away. phone-harness "
+        "imessage is short for phone-harness cloud imessage. status says whether "
         "iMessage is on for the phone or requested: one it is not on for is "
         "`not_enabled`, and its history is empty. webhook shows or changes where "
         "inbound messages are POSTed, and webhook test sends it one signed test event.",
@@ -3086,14 +3147,16 @@ def _cloud_parsers():
     imessage.add_argument("--inbound", action="store_true", help="list: only what the phone received")
     imessage.add_argument("--outbound", action="store_true", help="list: only what the phone sent")
     imessage.add_argument("--since", metavar="UNIX_SECONDS",
-                          help="list: only messages made after this time")
+                          help="list and watch: only messages made after this time")
     imessage.add_argument("--follow", action="store_true",
-                          help="list: poll for new messages and print each once, as it arrives, "
+                          help="list: wait for new messages and print each once, as it arrives, "
                                "until Ctrl-C")
     imessage.add_argument("--direction", metavar="WHICH",
-                          help="list: inbound, outbound or both (with --follow, default inbound)")
+                          help="list and watch: inbound, outbound or both (with --follow and watch, "
+                               "default inbound)")
     imessage.add_argument("--interval", metavar="SECONDS",
-                          help="list --follow: seconds between reads, 1 or more (default 3)")
+                          help="list --follow and watch: seconds between reads when the API cannot "
+                               "wait for a message yet, 1 or more (default 3)")
     imessage.add_argument("--url", metavar="URL",
                           help="webhook: POST inbound messages to this https address")
     imessage.add_argument("--clear", action="store_true", help="webhook: stop POSTing them")

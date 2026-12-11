@@ -36,10 +36,11 @@ messages   the phone's history, newest first: what went through the API, and
            its length. A phone that iMessage is not on for has an empty
            history, and that is not an error.
 watch      the messages that arrive from now on (or after a time), each once,
-           oldest first: the history read every few seconds. A one-time code
-           holds digits, so it arrives. `follow` is the command's way to
-           print them, and `wait_for_imessage` waits for the first that
-           matches.
+           oldest first. Each read waits on the API until a message arrives
+           (a long-poll); an API from before that is read every few seconds
+           instead. A one-time code holds digits, so it arrives. `follow` is
+           the command's way to print them, and `wait_for_imessage` waits for
+           the first that matches.
 status     whether iMessage is on for the phone, or requested, who recipients
            see messages come from, its caps and its use. A phone it is not on
            for says so as its state, `not_enabled`.
@@ -58,8 +59,10 @@ everything else; a signing secret never is. No error made here repeats a
 recipient or a text, and the API's never do: an error is shown to whoever ran
 the command, and it says what to do.
 """
+import http.client
 import math
 import re
+import threading
 import time
 import urllib.parse
 import uuid
@@ -75,15 +78,26 @@ MAX_WAIT = 30           # seconds the API will watch for what became of one
 # goes as `wait_seconds` only when its caller gives one.
 MAX_NOTE = 500          # characters of what a request says it is for
 PAGE = 100              # the most messages one read returns
+# Following what arrives, each read asks the API to wait this long for a
+# message (`wait`, 30 at most) and answers as soon as one is there: a
+# long-poll. Its answer is given up on this much later.
+FOLLOW_WAIT = 25
+FOLLOW_WAIT_MARGIN = 15
+# An API from before the long-poll refuses `wait`, and its history is read
+# every FOLLOW_EVERY seconds instead.
 FOLLOW_EVERY = 3        # seconds between reads when following what arrives
 FOLLOW_EVERY_LEAST = 1  # and the shortest a person may ask for
 FOLLOW_EVERY_MOST = 3600
-# Each read reaches back this many seconds past the newest message it has
-# seen, and skips what it has already given. A message's time is set as it is
-# written, so one can become readable a moment after a newer one has been
-# read; reading only after the newest would skip it.
+# Each of those reads reaches back this many seconds past the newest message
+# it has seen, and skips what it has already given. On such an API a
+# message's time is set as it is written, so one can become readable a moment
+# after a newer one has been read; reading only after the newest would skip it.
 FOLLOW_OVERLAP = 10
 FOLLOW_PAUSE_MOST = 30  # the longest a read that failed waits before the next
+FOLLOW_CHECK = 1        # seconds between checks, while a command waits, that its output is still read
+# The API's refusal of a query it does not take. An API from before the
+# long-poll names what it does take, and `wait` is not among them.
+TAKES_ONLY = "the query may hold"
 WAIT_FOR = 120          # seconds wait_for_imessage waits, unless told otherwise
 # The states in which nothing can arrive: iMessage closed on the service, not
 # switched on for the phone, or switched on and the phone not set up yet.
@@ -344,13 +358,16 @@ def _once_more_if_busy(call):
 
 # --- the device routes ----------------------------------------------------------
 
+def _route(device, tail):
+    return f"/me/devices/{urllib.parse.quote(str(device), safe='')}/imessage{tail}"
+
+
 def _ask(method, tail, body=None, device="DEVICE", sending=False, pairing=False, asking=False, missing=None,
          **kw):
     """`cloud._api` for one of a phone's iMessage routes. A refusal is an
     ImessageError that says what to do next; OSError when no answer came."""
-    path = f"/me/devices/{urllib.parse.quote(str(device), safe='')}/imessage{tail}"
     try:
-        return cloud._api(method, path, body, **kw)
+        return cloud._api(method, _route(device, tail), body, **kw)
     except cloud.CloudError as e:
         raise _refusal(e, device=device, sending=sending, pairing=pairing, asking=asking,
                        missing=missing) from None
@@ -595,67 +612,194 @@ def _created(row):
 
 def _passing(error):
     """Whether a read that failed may well work when it is made again in a
-    moment: no answer came, reads are capped for now, or the service is in
-    trouble. iMessage closed on the service is not passing, and neither is any
-    other refusal."""
+    moment: no answer came (or only part of one), reads are capped for now,
+    or the service is in trouble, as while the API restarts for a release.
+    iMessage closed on the service is not passing, and neither is any other
+    refusal."""
     if isinstance(error, ImessageError):
         return error.code != "imessage_unavailable" and (error.status == 429 or (error.status or 0) >= 500)
-    return isinstance(error, OSError)
+    return isinstance(error, (OSError, http.client.HTTPException))
 
 
-def watch(device_id, direction=None, since=None, every=FOLLOW_EVERY, until=None, note=None):
+def _cannot_wait(e):
+    """Whether the API refused a read for its `wait`. An API from before the
+    long-poll answers a query it does not take with a 400 `bad_request` that
+    names what a query may hold, and `wait` is not among them. No other 400
+    is this one."""
+    said = e.body.get("error")
+    return (e.status == 400 and e.code == "bad_request" and isinstance(said, str) and said.startswith(TAKES_ONLY)
+            and "wait" not in said)
+
+
+def _waited(device_id, query, since, wait):
+    """One read that the API holds until a message made after `since` (Unix
+    seconds; None is after the newest one now) is there, or `wait` seconds go
+    by. -> (messages, next_since): the oldest PAGE of them, newest first, and
+    where the next read starts. None when the API cannot wait: it refused
+    `wait`, or it answered without `next_since`, so its answer did not wait
+    and is not that page."""
+    ask = {"limit": PAGE, **query, **({} if since is None else {"since": since}), "wait": wait}
+    try:
+        page = cloud._api("GET", _route(device_id, "/messages?" + urllib.parse.urlencode(ask)),
+                          timeout=wait + FOLLOW_WAIT_MARGIN)
+    except cloud.CloudError as e:
+        if _cannot_wait(e):
+            return None
+        raise _refusal(e, device=device_id) from None
+    if not isinstance(page, dict) or "next_since" not in page:
+        return None
+    rows = page.get("messages") if isinstance(page.get("messages"), list) else []
+    return [row for row in rows if isinstance(row, dict)], page["next_since"]
+
+
+def _there(device_id, query):
+    """What is in the history now, newest first, as far back as the read
+    after it reaches (FOLLOW_OVERLAP seconds before the newest): none of it
+    is new. -> (messages, None)."""
+    rows, top = [], None
+    for row in _pages(device_id, query):
+        at = _created(row)
+        if at is not None:
+            top = at if top is None else top
+            if at <= top - FOLLOW_OVERLAP:
+                break
+        rows.append(row)
+    return rows, None
+
+
+def _after(device_id, query, low):
+    """Every message made after `low` (None: every one), newest first, read
+    through every page, so a burst is not cut short. -> (messages, None)."""
+    return list(_pages(device_id, {**query, **({} if low is None else {"since": low})})), None
+
+
+def _onward(after, said, newest):
+    """Where the next read that waits starts: the API's `next_since`, and
+    never before where this one started. From an API that names none, the
+    newest message given."""
+    if not isinstance(said, bool) and isinstance(said, (int, float)) and math.isfinite(said):
+        return said if after is None else max(after, said)
+    return max((at for at in (after, newest) if at is not None), default=None)
+
+
+_UNREAD = object()      # what a call gives once the command's output is no longer read
+
+
+def _meanwhile(call, reading):
+    """call(), or _UNREAD as soon as `reading()` says that the output is no
+    longer read. The call runs in a thread of its own, and `reading` is asked
+    every FOLLOW_CHECK seconds until it ends, so a follow ends when whatever
+    reads it goes away (`| head -n 1`), not at the next message it writes.
+    With `reading` None, it is call()."""
+    if reading is None:
+        return call()
+    done, ended = threading.Event(), []
+
+    def run():
+        try:
+            ended.append((call(), None))
+        except BaseException as error:          # SystemExit too: it is the caller's to raise
+            ended.append((None, error))
+        finally:
+            done.set()
+    threading.Thread(target=run, daemon=True).start()
+    while not done.wait(FOLLOW_CHECK):
+        if not reading():
+            return _UNREAD
+    answer, error = ended[0]
+    if error is not None:
+        raise error
+    return answer
+
+
+def _paused(seconds, reading):
+    """time.sleep(seconds), with `reading()` asked every FOLLOW_CHECK seconds
+    whether the output is still read. -> False as soon as it is not."""
+    if reading is None:
+        time.sleep(seconds)
+        return True
+    end = time.monotonic() + seconds
+    while reading():
+        left = end - time.monotonic()
+        if left <= 0:
+            return True
+        time.sleep(min(left, FOLLOW_CHECK))
+    return False
+
+
+def watch(device_id, direction=None, since=None, every=FOLLOW_EVERY, until=None, note=None, polled=None,
+          reading=None):
     """Each message of the iPhone `device_id` made after `since` (Unix
     seconds), once, oldest first, as it arrives. With `since` None it is each
-    message that was not in the history at the first read that worked.
-    `direction` is "inbound", "outbound" or None for both.
+    message that was not in the history when this started. `direction` is
+    "inbound", "outbound" or None for both.
 
-    The history is read every `every` seconds, and through every page, so
-    nothing is skipped however many arrive between two reads. A read asks for
-    what was made after the newest message seen, less FOLLOW_OVERLAP seconds,
-    and skips what it has already given.
+    Each read asks the API to wait until a message is there (`wait`, up to
+    FOLLOW_WAIT seconds and never past `until`), then for what was made after
+    the newest one it gave (`next_since`), so a burst comes a page at a time,
+    none skipped and none twice. A message already given is skipped all the
+    same. An API from before the long-poll turns `wait` away: `polled()` is
+    told, and from then on the history is read every `every` seconds, through
+    every page, from FOLLOW_OVERLAP seconds before the newest message seen.
 
-    It ends at `until`, a time.monotonic() deadline, or never. A read that
-    fails for want of an answer, or that the service turns away for now, is
-    made again, less often while it keeps failing: `note(error)` is told when
-    reads start to fail and `note(None)` when they work again. Any other
+    It ends at `until`, a time.monotonic() deadline, or never; and as soon as
+    `reading()` says that the output is no longer read. A read that fails for
+    want of an answer, or that the service turns away for now (the API
+    restarting for a release, a 429), is made again: after the seconds a 429
+    names, else less often while reads keep failing. `note(error)` is told
+    when reads start to fail and `note(None)` when they work again. Any other
     refusal is an ImessageError, and it ends this."""
     query = {"direction": direction} if direction else {}
     seen = {}                       # id -> when it was made, for each message a read can still return
-    floor, newest = since, None     # nothing made at or before `floor` is given; the newest made so far
-    started = since is not None     # with no `since`, the first read marks what is there already
+    floor, newest = since, None     # nothing made at or before `floor` is given; the newest given so far
+    after = since                   # a read that waits asks for what was made after this
+    waits = True                    # until the API turns `wait` away
+    started = since is not None     # reading every few seconds with no `since`: the first read marks what is there
     failing, wait_more = 0, 0
     while True:
-        fresh = []
+        fresh, asked, held = [], time.monotonic(), 0
         try:
-            if not started:
-                # Newest first, as far back as the next read reaches. A read
-                # that fails here counts for nothing: the next one starts over.
-                there, top = {}, None
-                for row in _pages(device_id, query):
-                    at = _created(row)
-                    if at is not None:
-                        top = at if top is None else top
-                        if at <= top - FOLLOW_OVERLAP:
-                            break
-                    there[row.get("id")] = at
-                seen.update(there)
-                newest, started = top, True
+            if waits:
+                held = FOLLOW_WAIT if until is None else max(0, min(FOLLOW_WAIT, math.ceil(until - asked)))
+                answer = _meanwhile(lambda: _waited(device_id, query, after, held), reading)
+                if answer is None:
+                    # An API from before the long-poll. Read it every few
+                    # seconds from here on, from where the waiting left off,
+                    # and at once.
+                    waits, started = False, started or after is not None
+                    if newest is None and after is not None:
+                        floor = after                   # what was there by then is not new
+                    if polled:
+                        polled()
+                    continue
+            elif not started:
+                # A read that fails here counts for nothing: the next one starts over.
+                answer = _meanwhile(lambda: _there(device_id, query), reading)
             else:
                 low = max((bound for bound in (floor, None if newest is None else newest - FOLLOW_OVERLAP)
                            if bound is not None), default=None)
-                rows = list(_pages(device_id, {**query, **({} if low is None else {"since": low})}))
-                for row in reversed(rows):              # oldest first
-                    key, at = row.get("id"), _created(row)
-                    if key in seen or (floor is not None and at is not None and at <= floor):
-                        continue
-                    seen[key] = at
-                    fresh.append(row)
-                    newest = at if at is not None and (newest is None or at > newest) else newest
-                if newest is not None:                  # what the next read cannot return
-                    low = max(newest - FOLLOW_OVERLAP, floor if floor is not None else -math.inf)
-                    for key in [key for key, at in seen.items() if at is not None and at <= low]:
-                        del seen[key]
-        except (OSError, ImessageError) as error:
+                answer = _meanwhile(lambda: _after(device_id, query, low), reading)
+            if answer is _UNREAD:
+                return
+            rows, said = answer
+            if not (waits or started):
+                seen.update((row.get("id"), _created(row)) for row in rows)
+                newest = next((at for at in map(_created, rows) if at is not None), None)
+                rows, started = [], True
+            for row in reversed(rows):                  # oldest first
+                key, at = row.get("id"), _created(row)
+                if key in seen or (floor is not None and at is not None and at <= floor):
+                    continue
+                seen[key] = at
+                fresh.append(row)
+                newest = at if at is not None and (newest is None or at > newest) else newest
+            if waits:
+                after = _onward(after, said, newest)
+            if newest is not None:                      # what the next read cannot return
+                low = max(newest - FOLLOW_OVERLAP, floor if floor is not None else -math.inf)
+                for key in [key for key, at in seen.items() if at is not None and at <= low]:
+                    del seen[key]
+        except (OSError, http.client.HTTPException, ImessageError) as error:
             if not _passing(error):
                 raise
             failing += 1
@@ -667,13 +811,24 @@ def watch(device_id, direction=None, since=None, every=FOLLOW_EVERY, until=None,
                 note(None)
             failing, wait_more = 0, 0
         yield from fresh
-        pause = max(wait_more, min(FOLLOW_PAUSE_MOST, every * 2 ** max(0, failing - 1)) if failing else every)
+        base = FOLLOW_EVERY if waits else every
+        if failing:
+            # The seconds a 429 names, else doubled while reads keep failing.
+            pause = wait_more or min(FOLLOW_PAUSE_MOST, base * 2 ** (failing - 1))
+        elif waits:
+            # The next read waits on the API, so it is made at once. One that
+            # waited and came back at once with nothing new is not: an API
+            # that does not hold a read is not asked in a loop.
+            pause = base if held and not fresh and time.monotonic() - asked < FOLLOW_EVERY_LEAST else 0
+        else:
+            pause = every
         if until is not None:
             left = until - time.monotonic()
             if left <= 0:
                 return
             pause = min(pause, left)
-        time.sleep(pause)
+        if pause and not _paused(pause, reading):
+            return
 
 
 def _receiving(device_id):
@@ -699,22 +854,31 @@ def _receiving(device_id):
     raise ImessageError(f"{why}, so no message can arrive on it.{then}", code=f"imessage_{state}")
 
 
-def follow(device_id, show, direction="inbound", since=None, every=FOLLOW_EVERY, began=None, note=None):
-    """`phone-harness cloud imessage list --follow`: `show(message)` for each
-    message that arrives, once, oldest first (see watch), until Ctrl-C, or
-    until whatever reads the output goes away. It first makes sure that a
+def follow(device_id, show, direction="inbound", since=None, every=FOLLOW_EVERY, began=None, note=None,
+           polled=None, reading=None):
+    """`phone-harness cloud imessage list --follow`, and `watch`:
+    `show(message)` for each message that arrives, once, oldest first (see
+    watch), until Ctrl-C, or until whatever reads the output goes away, which
+    `reading()` says or the next `show` finds out. It first makes sure that a
     message can arrive (ImessageError when none can), then calls `began()`.
-    -> how many were shown."""
+    `polled()` is told when the API cannot wait for a message, and its history
+    is read every `every` seconds instead. -> how many were shown."""
     with _noted("follow", via="command", direction=direction or "both", since=since, every=every) as facts:
         facts["messages"] = 0
         since = _since_checked(since)
+
+        def poll():
+            facts["polled"] = True
+            if polled:
+                polled()
         try:
             _receiving(device_id)
             if began:
                 began()
-            for message in watch(device_id, direction, since, every, note=note):
+            for message in watch(device_id, direction, since, every, note=note, polled=poll, reading=reading):
                 show(message)
                 facts["messages"] += 1
+            facts["ended"] = "stopped"          # what read the output has gone
         except (KeyboardInterrupt, BrokenPipeError):
             facts["ended"] = "stopped"
     return facts["messages"]
@@ -861,8 +1025,9 @@ def wait_for_imessage(phone=None, contains=None, pattern=None, since=None, timeo
     iPhone this script is driving. Only a message made after `since` (Unix
     seconds) counts, or with None one that was not there when this started:
     pass the time from before the code was asked for, so a code that arrives
-    before this call is not missed. The history is read every FOLLOW_EVERY
-    seconds.
+    before this call is not missed. Each read waits on the API for a message
+    to arrive, as `watch` says; an API from before that is read every
+    FOLLOW_EVERY seconds.
 
     ImessageTimeout, a TimeoutError, when none has arrived in `timeout`
     seconds. An ImessageError at once when no message can arrive on the phone

@@ -127,19 +127,27 @@ phone-harness cloud imessage request                  # ask for iMessage on the 
 phone-harness cloud imessage setup                    # once it is on: pair the phone, once
 phone-harness cloud imessage send ios +14155550123 "On my way"
 phone-harness cloud imessage list                     # what it sent and received, newest first
+phone-harness cloud imessage watch                    # each text that arrives, as one line of JSON
 ```
 
-`list --follow` polls for new messages and prints each once, as it arrives. With `--json`, stdout is JSON Lines and nothing else (notes and errors go to stderr), so a script can read the messages line by line:
+To receive texts, nothing has to be hosted: `watch` prints each message that arrives, once, as one line of JSON on stdout, and nothing else (notes and errors go to stderr). Each read waits on the API until a message arrives. `watch` is `list --follow --json`, and `phone-harness imessage watch` is short for `phone-harness cloud imessage watch`. It runs until Ctrl-C, or until what reads it goes away:
+
+```bash
+phone-harness imessage watch | head -n 1      # wait for the next text, print it, and end
+```
+
+A script reads the messages line by line:
 
 ```python
 import json, subprocess
 
-follow = subprocess.Popen(["phone-harness", "cloud", "imessage", "list", "--follow", "--json"],
-                          stdout=subprocess.PIPE, text=True)
-for line in follow.stdout:              # one new message a line, as it arrives
+watch = subprocess.Popen(["phone-harness", "cloud", "imessage", "watch"], stdout=subprocess.PIPE, text=True)
+for line in watch.stdout:               # one new message a line, as it arrives
     message = json.loads(line)
     print(message["from"], message["text"])
 ```
+
+`list --follow` waits for new messages the same way and prints each once, as it arrives, in a table; with `--json`, stdout is JSON Lines, as from `watch`.
 
 ## How it works
 
