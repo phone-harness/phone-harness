@@ -399,11 +399,12 @@ class Android(Backend):
                 raise
             return self._pixel_text(min_confidence)
         out = []
-        for n in nodes:
-            s = n["text"] or n["desc"]
-            if s:
-                out.append({"text": s, "confidence": 1.0, "source": "tree",
-                            "x": n["x"], "y": n["y"], "w": n["w"], "h": n["h"]})
+        if 1.0 >= min_confidence:
+            for n in nodes:
+                s = n["text"] or n["desc"]
+                if s:
+                    out.append({"text": s, "confidence": 1.0, "source": "tree",
+                                "x": n["x"], "y": n["y"], "w": n["w"], "h": n["h"]})
         return out
 
     def _pixel_text(self, min_confidence=0.3):
