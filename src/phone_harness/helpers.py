@@ -605,14 +605,15 @@ def push_file(path):
 def send_imessage(to, text, wait=None):
     """Send one iMessage from a cloud iPhone to one phone number or email
     address: text only, no SMS. Prints what became of it and returns the
-    message {id, status, reason, characters, ...}. Only status 'delivered'
-    was seen to arrive. 'sent' is not a failure and may well have arrived:
-    never send it again to make sure. 'unknown' may have gone, so never send
-    it again blindly. `wait` is how long to watch for that, 0 to 30 seconds;
-    left out, the service decides. The send takes the phone's screen for a
-    few seconds and leaves it on the Home Screen, or on the conversation when
-    `wait` is 0. Needs iMessage switched on for the phone, which Phone Harness
-    does on request. Cloud iPhones only."""
+    message {id, status, reason, characters, ...}. It answers when the phone
+    hands the message to Messages: 'sent', which is not a failure, so never
+    send it again to make sure. Its delivery is reported after:
+    list_imessages() shows the message, by its id, 'delivered' once that is
+    seen. `wait` (1 to 30 seconds) waits that long for the delivery instead,
+    and 0 answers at once. 'unknown' may have gone, so never send it again
+    blindly. The send takes the phone's screen for a few seconds. Needs
+    iMessage switched on for the phone, which Phone Harness does on request.
+    Cloud iPhones only."""
     from . import imessage
     return imessage.send_imessage(to, text, phone, wait=wait)
 

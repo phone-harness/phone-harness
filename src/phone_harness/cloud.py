@@ -2291,7 +2291,7 @@ def _reservations(args):
 IMESSAGE_USAGE = (
     "Usage: phone-harness cloud imessage request [DEVICE] [--note TEXT] [--json]\n"
     "       phone-harness cloud imessage setup [DEVICE] [--json]\n"
-    "       phone-harness cloud imessage send DEVICE TO TEXT [--wait SECONDS] [--json]\n"
+    "       phone-harness cloud imessage send DEVICE TO TEXT [--wait-for-delivery] [--json]\n"
     "       phone-harness cloud imessage list [DEVICE] [--limit N] [--inbound|--outbound]\n"
     "                                         [--since UNIX_SECONDS] [--json]\n"
     "       phone-harness cloud imessage list [DEVICE] --follow [--direction inbound|outbound|both]\n"
@@ -2302,12 +2302,12 @@ IMESSAGE_USAGE = (
     "DEVICE is the iPhone's catalog id or label. Every command but send may leave it out when the\n"
     "account has one iPhone.")
 # The flags each one takes, besides --json. `webhook test` takes none.
-_IMESSAGE_FLAGS = {"request": {"--note"}, "setup": set(), "send": {"--wait"},
+_IMESSAGE_FLAGS = {"request": {"--note"}, "setup": set(), "send": {"--wait-for-delivery"},
                    "list": {"--limit", "--inbound", "--outbound", "--direction", "--since", "--follow",
                             "--interval"},
                    "status": set(), "webhook": {"--url", "--clear", "--rotate"}}
 # The flags that take a value.
-_IMESSAGE_VALUES = ("--wait", "--limit", "--since", "--url", "--note", "--interval", "--direction")
+_IMESSAGE_VALUES = ("--limit", "--since", "--url", "--note", "--interval", "--direction")
 
 
 class _Refused(SystemExit):
@@ -2389,24 +2389,18 @@ def _imessage_setup(client, rest, given, as_json):
 
 
 def _imessage_send(client, rest, given, as_json):
-    wait = None                                         # unless one is given, the service decides
-    if "--wait" in given:
-        try:
-            wait = float(given["--wait"])
-        except ValueError:
-            wait = -1
-        if not 0 <= wait <= client.MAX_WAIT:             # which a NaN is not, either
-            raise _Refused("bad_wait", f"--wait must be a number of seconds, 0 to {client.MAX_WAIT}.")
-        wait = int(wait) if wait.is_integer() else wait
+    # The API answers when the phone hands the message to Messages, `sent`,
+    # unless it is asked to wait for the delivery.
+    waiting = "--wait-for-delivery" in given
     entry = _iphone(rest[0])
     device, key = entry["id"], uuid.uuid4().hex
     # One key for the command: a request that was refused for want of a session
     # sent nothing, and the one after it is still the one message this sends.
     message = _with_session(client, entry, as_json,
-                            lambda: client.send(device, rest[1], rest[2], wait=wait, key=key))
+                            lambda: client.send(device, rest[1], rest[2], wait_for_delivery=waiting, key=key))
     if as_json:
         print(json.dumps(message, indent=2))
-    status, said = message.get("status"), client.outcome(message)
+    status, said = message.get("status"), client.outcome(message, waited=waiting)
     sent, count = message.get("id") or "?", client._characters(rest[2], message)
     # `sent` is a success: its delivery was not seen, which is not a failure.
     # `queued` and `sending` are still going, and that is not one either.
@@ -2417,7 +2411,7 @@ def _imessage_send(client, rest, given, as_json):
     if not as_json:
         print(f"{term.mark()} {said}" if status == "delivered" else said)
         _print_rows([("message", sent), ("characters", f"{count:,}")])
-        if status in ("queued", "sending"):
+        if status in ("sent", "queued", "sending"):           # its delivery shows there, by its id
             print(term.note(f"  {'check':<12} phone-harness cloud imessage list {device} --outbound"))
     return 0
 
@@ -2783,7 +2777,7 @@ def _imessage(args):
         value = _option(words, name)
         if value is not None:
             given[name] = value
-    for name in ("--inbound", "--outbound", "--clear", "--rotate", "--follow"):
+    for name in ("--inbound", "--outbound", "--clear", "--rotate", "--follow", "--wait-for-delivery"):
         if _flag(words, name):
             given[name] = True
     verbs = {"request": _imessage_request, "setup": _imessage_setup, "send": _imessage_send,
@@ -2865,17 +2859,18 @@ CLI_USAGE = """Usage:
                                                switched on and before its first send. Takes about five
                                                seconds, up to half a minute when the phone does not
                                                answer, and leaves the phone on its Home Screen
-  phone-harness cloud imessage send DEVICE TO TEXT [--wait SECONDS]
+  phone-harness cloud imessage send DEVICE TO TEXT [--wait-for-delivery]
                                                send one iMessage from it: text only, one recipient (a
                                                phone number or an email address), no SMS. Prints the
-                                               message's status. Only `delivered` was seen to arrive;
-                                               `sent` is not a failure and is never sent again to make
-                                               sure, and `unknown` is never sent again blindly. --wait
-                                               is how long to watch for that, 0 to 30 seconds; left
-                                               out, the service decides. The send takes the phone's
-                                               screen and ends on the Home Screen, or with --wait 0 on
-                                               the conversation. A TEXT that starts with a dash goes
-                                               after a bare --
+                                               message's id and status. It answers `sent` when the
+                                               phone hands the message to Messages: that is not a
+                                               failure, and it is never sent again to make sure. Check
+                                               its delivery with `cloud imessage list`, by the
+                                               message's id. --wait-for-delivery answers once it is
+                                               delivered, or after 30 seconds. `unknown` is never sent
+                                               again blindly. The send takes the phone's screen for a
+                                               few seconds. A TEXT that starts with a dash goes after
+                                               a bare --
   phone-harness cloud imessage list [DEVICE] [--limit N] [--inbound|--outbound] [--since UNIX_SECONDS]
                                                the phone's messages, newest first (default 20): what
                                                Phone Harness sent from it, and what has arrived.
@@ -3063,12 +3058,14 @@ def _cloud_parsers():
         "before the first send, and again when a send says setup is needed. It takes "
         "about five seconds, and up to half a minute when the phone does not answer or "
         "while iOS waits on its screen for an answer to a question. send prints the "
-        "message's status: only `delivered` was seen to arrive; `sent` reached Messages "
-        "and its delivery was not seen, which is not a failure, so it is never sent "
-        "again to make sure; `unknown` may or may not have gone, so it is never sent "
-        "again blindly. A send takes the phone's screen for a few seconds and ends on "
-        "its Home Screen (with --wait 0, on the conversation), so do not drive that "
-        "phone until it returns. A TEXT that starts with a dash goes after a bare --. "
+        "message's id and status. It answers when the phone hands the message to "
+        "Messages: `sent`, which is not a failure, so it is never sent again to make "
+        "sure. Check its delivery with `cloud imessage list`, by the message's id: it "
+        "turns `delivered` once that is seen. --wait-for-delivery answers once the "
+        "message is delivered instead, or after 30 seconds. `unknown` may or may not "
+        "have gone, so it is never sent again blindly. A send takes the phone's screen "
+        "for a few seconds, so do not drive that phone until it returns. A TEXT that "
+        "starts with a dash goes after a bare --. "
         "setup and send start a session on the iPhone when none is running, and leave "
         "it running. list shows what the phone sent and received, newest first; a reply "
         "is recorded a few seconds after it reaches the phone. list --follow polls "
@@ -3082,9 +3079,9 @@ def _cloud_parsers():
         kind=term.WordsParser)
     imessage.add_argument("--note", metavar="TEXT",
                           help="request: what iMessage is for, at most 500 characters")
-    imessage.add_argument("--wait", metavar="SECONDS",
-                          help="send: how long to watch for the outcome, 0 to 30, fractions "
-                               "allowed (left out, the service decides)")
+    imessage.add_argument("--wait-for-delivery", action="store_true",
+                          help="send: answer once the message is delivered, or after 30 seconds, "
+                               "instead of when the phone hands it to Messages")
     imessage.add_argument("--limit", metavar="N", help="list: how many messages (default 20)")
     imessage.add_argument("--inbound", action="store_true", help="list: only what the phone received")
     imessage.add_argument("--outbound", action="store_true", help="list: only what the phone sent")

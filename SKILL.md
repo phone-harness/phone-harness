@@ -49,7 +49,7 @@ no hardware and is always the fallback.
 - `open_url(url)` - Open an https link in the phone's browser, whole. Cloud phones only for now.
 - `wake()` - Wake a cloud iPhone that is asleep or on its lock screen. No passcode is typed. Cloud iPhones only.
 - `push_file(path)` - Send a file to the phone; it opens in the phone's browser under its own name. Cloud phones only for now.
-- `send_imessage(to, text, wait=None)` - Send one iMessage from a cloud iPhone to one phone number or email address: text only, no SMS. Returns the message; only a `status` of `'delivered'` was seen to arrive, and `'sent'` is not a failure: never send it again to make sure. `wait` is how long to watch for that; left out, the service decides. Cloud iPhones only.
+- `send_imessage(to, text, wait=None)` - Send one iMessage from a cloud iPhone to one phone number or email address: text only, no SMS. Returns the message once the phone hands it to Messages, `'sent'`: not a failure, so never send it again to make sure. Its delivery shows after, in `list_imessages()` (`'delivered'`); `wait` (1 to 30 seconds) waits that long for it instead. Cloud iPhones only.
 - `list_imessages(limit=20, direction=None, since=None)` - A cloud iPhone's iMessages, newest first: what it sent and what has arrived. A reply shows up a few seconds after it reaches the phone. Cloud iPhones only.
 - `wait_for_imessage(phone=None, *, contains=None, pattern=None, since=None, timeout=120)` - Wait for the first inbound iMessage that matches, such as a one-time code, and return it; `TimeoutError` when none arrives in time. Take `since=time.time()` before the code is asked for. Cloud iPhones only.
 - `swipe(direction, distance=0.4, at=None)` - Flick. `direction` is finger motion: `"up"`, `"down"`, `"left"`, or `"right"`.
@@ -363,7 +363,7 @@ documents or decodes.
 | `focus.probe` | | an opaque snapshot. Local: `(True,)`. |
 | `focus.diff` | `before, after` | `{raised, stole_focus}`. Local: both false. |
 | `url.open` | `url` | app id. Opens an https link in the phone's browser, whole. Timeout 60s. |
-| `imessage.send` | `to, text, wait_seconds` | the message `{id, status, reason, characters, ...}`. One iMessage, text only, to one recipient; see **iMessage on a cloud iPhone**. `wait_seconds` is sent only when given; left out, the service decides. Timeout `wait_seconds + 45` seconds, 75 with none. |
+| `imessage.send` | `to, text, wait_seconds` | the message `{id, status, reason, characters, ...}`. One iMessage, text only, to one recipient; see **iMessage on a cloud iPhone**. `wait_seconds` is sent only when given: left out, the answer comes when the phone hands the message to Messages; 1 to 30 waits that long for the delivery, and 0 answers at once. Timeout `wait_seconds + 45` seconds, 75 with none. |
 | `tree` | | `[node]` where the device has one |
 | `raw` | backend-specific | host result |
 
@@ -465,24 +465,29 @@ m = wait_for_imessage(pattern=r"\b\d{6}\b", since=asked)    # the first that mat
   `send_imessage` uses the session the script is on, and sends only when that
   phone lists the op: check `supports('imessage.send')`.
 - **Report the status as it is.** A send answers with a message,
-  `{id, status, reason, characters, to, text, ...}`. Only `delivered` was
-  seen to arrive, and `sent` is not a failure:
+  `{id, status, reason, characters, to, text, ...}`, when the phone hands it
+  to Messages: `sent`, a few seconds in. Its delivery is reported after: the
+  same message, by its `id`, turns `delivered` in `list_imessages()` and
+  `cloud imessage list DEVICE --outbound` once that is seen. To wait for it
+  instead, `cloud imessage send --wait-for-delivery` answers once the message
+  is delivered, or after 30 seconds (`wait=` seconds in a script). Only
+  `delivered` was seen to arrive, and `sent` is not a failure:
 
   | `status` | Means |
   | --- | --- |
-  | `delivered` | Messages showed Delivered, or a read receipt, under it within the wait. |
-  | `sent` | The phone handed it to Messages, and its delivery was not seen within the wait. Not a failure: it may well have been delivered. It is not updated later. |
+  | `delivered` | Messages showed Delivered, or a read receipt, under it. |
+  | `sent` | The phone handed it to Messages, and no delivery has been seen. Not a failure: it may well have been delivered, and the history shows it `delivered` once that is seen. |
   | `failed` | It did not go. `reason` says why. |
   | `unknown` | The phone took the message and nothing more could be confirmed. It may have gone: never send it again blindly. |
-  | `queued`, `sending` | Still going: the phone has been asked, or has picked the message up. It is the answer to a short wait, and to a request repeated while the first is still in flight. Not a failure: the history says how it ended. |
+  | `queued`, `sending` | Still going: the phone has been asked, or has picked the message up. It is the answer to `wait=0`, and to a request repeated while the first is still in flight. Not a failure: the history says how it ended. |
 
   Never send a `sent` message again to make sure: that is a second message
   to a real person. `delivered` is said only of what was seen, so two kinds
   of message stay `sent` although they may well have arrived. One is a text
   this phone has sent before, to anybody, unless its delivery was seen
-  happening during the wait. The other is the first send on a phone, until
-  iOS's one question about opening the conversation is answered on it. Tell
-  the user it was sent: not "delivered", and not "failed".
+  happening. The other is the first send on a phone, until iOS's one
+  question about opening the conversation is answered on it. Tell the user
+  it was sent: not "delivered", and not "failed".
 
   The command exits 0 for `delivered`, `sent`, `queued` and `sending`, and 1
   for `failed`, `unknown` and every refusal. After `unknown`, or an error that
@@ -503,13 +508,11 @@ m = wait_for_imessage(pattern=r"\b\d{6}\b", since=asked)    # the first that mat
   the phone; nothing was sent: send it again). A reason that is not listed
   is a failure too. Five failed sends in a row, of any reason, pause the
   phone, and sends then answer `imessage_paused`: stop and tell the user.
-- **A send takes the phone's screen.** A waited send takes the phone's screen
-  for a few seconds and leaves it on the Home Screen, so do not drive that
-  phone until the send returns, and read the screen again afterwards. `--wait`
-  (`wait=` in a script) is how long to watch for the outcome: 0 to 30 seconds,
-  fractions allowed; left out, the service decides. `--wait 0` returns as soon
-  as the phone has been asked and leaves the conversation on screen. One
-  message is sent at a time.
+- **A send takes the phone's screen.** A send takes the phone's screen for a
+  few seconds, so do not drive that phone until the send returns, and read
+  the screen again afterwards. In a script, `wait=` is how many seconds to
+  wait for the delivery, 1 to 30, fractions allowed; `wait=0` answers as soon
+  as the phone has been asked. One message is sent at a time.
 - **Reading replies.** A reply is an inbound message:
   `list_imessages(direction="inbound")`, or `cloud imessage list DEVICE
   --inbound`. Each has `from` (a number, an email address, or a contact's name

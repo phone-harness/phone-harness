@@ -70,9 +70,9 @@ from .transport import Unsupported
 
 MAX_TEXT = 4000         # characters in one message
 MAX_WAIT = 30           # seconds the API will watch for what became of one
-# A send has no wait of its own: `wait_seconds` is passed only when its caller
-# gives one, and otherwise the API decides how long to watch. That default is
-# the API's to change, so nothing here repeats it.
+# A send answers when the phone hands the message to Messages, unless it asks
+# to wait for the delivery. The helper's `wait` is the older way to ask, and
+# goes as `wait_seconds` only when its caller gives one.
 MAX_NOTE = 500          # characters of what a request says it is for
 PAGE = 100              # the most messages one read returns
 FOLLOW_EVERY = 3        # seconds between reads when following what arrives
@@ -95,21 +95,27 @@ BUSY_WAIT = 2           # seconds to wait out `imessage_busy` when the API names
 BUSY_WAIT_MOST = 10     # and the longest it is waited out; past that it is the caller's to retry
 
 # What a message's `status` means. Only the first was seen to arrive. `sent`
-# is not a failure: a delivery is only said of what was seen, so a text this
-# phone has sent before (an older copy of it can have Delivered under it) and
-# the first send on a phone can stay `sent` and have arrived all the same.
-# `queued` and `sending` are still going: the answer to a short wait, and to a
-# request repeated under its Idempotency-Key while the first is in flight.
+# is what a send answers by default, when the phone hands the message to
+# Messages, and its delivery is reported after, in the history. It is not a
+# failure: a delivery is only said of what was seen, so a text this phone has
+# sent before (an older copy of it can have Delivered under it) and the first
+# send on a phone can stay `sent` and have arrived all the same. `queued` and
+# `sending` are still going: the answer to a short wait, and to a request
+# repeated under its Idempotency-Key while the first is in flight.
 STATUS = {
     "delivered": "Messages showed Delivered, or a read receipt, under it",
-    "sent": ("the phone handed it to Messages, and its delivery was not seen within the wait. That is "
-             "not a failure, and it may well have been delivered: do not send it again to make sure"),
+    "sent": ("the phone handed it to Messages. That is not a failure: its delivery shows in the history "
+             "once it is seen, so do not send it again to make sure"),
     "failed": "it did not go",
     "unknown": ("the phone took the message and nothing more could be confirmed; do not send it "
                 "again blindly"),
     "queued": "still going; the phone has been asked and has not picked the message up yet",
     "sending": "still going; the phone has picked the message up and has not finished",
 }
+# `sent` after a wait for the delivery: none was seen before the wait ended.
+SENT_AFTER_WAIT = ("the phone handed it to Messages, and its delivery was not seen within the wait. That "
+                   "is not a failure, and it may well have been delivered: do not send it again to make "
+                   "sure")
 # Why a `failed` one did not go. A reason that is not here is still a failure.
 # The shortcuts are Phone Harness's to put on a phone; nobody builds them.
 REASONS = {
@@ -182,14 +188,17 @@ class ImessageTimeout(ImessageError, TimeoutError):
     Its `code` is `timeout`, and `except TimeoutError` catches it too."""
 
 
-def outcome(message):
+def outcome(message, waited=False):
     """What became of a sent message: its status, then what that means, and
     what to do about a failure that has a remedy. Only `delivered` says that
-    it was seen to arrive, and `sent` says not to send it again."""
+    it was seen to arrive, and `sent` says not to send it again. `waited` is
+    whether the send waited for the delivery."""
     status, reason = message.get("status"), message.get("reason")
     if status == "failed":
         return (f"failed: {REASONS.get(reason, STATUS['failed'])}" + (f" ({reason})" if reason else "")
                 + (f". {REMEDIES[reason]}" if reason in REMEDIES else ""))
+    if status == "sent" and waited:
+        return f"sent: {SENT_AFTER_WAIT}"
     return f"{status}: {STATUS.get(status, 'not a status this version knows, so not a delivery')}"
 
 
@@ -374,12 +383,13 @@ def _message(answer, device="DEVICE"):
     return answer
 
 
-def send(device_id, to, text, wait=None, key=None):
+def send(device_id, to, text, wait_for_delivery=False, key=None):
     """One iMessage from the iPhone `device_id`, by its device route. -> the
     message; its `status` says what became of it.
 
-    `wait` is how long the API watches for that, 0 to 30 seconds. None asks
-    for no wait in particular, and the API uses its own.
+    The API answers when the phone hands the message to Messages, `sent`, and
+    reports the delivery after, in the history. `wait_for_delivery` asks it
+    to answer once the message is delivered instead, or after 30 seconds.
 
     `key` is the request's Idempotency-Key. The API answers a second request
     under the same key and body with the first message and sends nothing, so
@@ -390,14 +400,14 @@ def send(device_id, to, text, wait=None, key=None):
     was sent; ImessageError `unconfirmed` when no answer says whether it went,
     which a refusal that comes after a lost answer does not say either."""
     with _noted("send", via="command", characters=_characters(text), to=to, text=text) as facts:
-        to, text, wait = _checked(to, text, wait)
-        facts["wait_seconds"] = wait
-        body = _sending(to, text, wait)
+        to, text, _ = _checked(to, text, None)
+        facts["wait"] = "delivered" if wait_for_delivery else None
+        body = {"to": to, "text": text, **({"wait": "delivered"} if wait_for_delivery else {})}
         headers = {"Idempotency-Key": key or uuid.uuid4().hex}
 
         def ask():
             return _ask("POST", "/messages", body, device=device_id, sending=True, headers=headers,
-                        timeout=(MAX_WAIT if wait is None else wait) + ANSWER_MARGIN)
+                        timeout=MAX_WAIT + ANSWER_MARGIN)
 
         lost = []
 
@@ -757,7 +767,7 @@ def send_imessage(to, text, backend, wait=None):
     """The `send_imessage` helper: one iMessage from the iPhone this script is
     driving, sent as the op `imessage.send` to the session's control URL.
     Prints what became of it in one line, and returns the message. `wait`
-    goes with it only when it is given.
+    goes with it, as `wait_seconds`, only when it is given.
 
     An op has no Idempotency-Key, so an answer that is lost is never asked for
     again: that send is `unconfirmed`, and the phone's history says whether it
@@ -791,7 +801,7 @@ def send_imessage(to, text, backend, wait=None):
                      characters=_characters(text, message))
         if isinstance(message.get("device_id"), str) and message["device_id"]:
             _devices[sess["sid"]] = message["device_id"]
-        print(f"iMessage {outcome(message)}")
+        print(f"iMessage {outcome(message, waited=bool(wait))}")
     return message
 
 

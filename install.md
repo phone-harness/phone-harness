@@ -103,9 +103,11 @@ That reaches the default phone. If it fails, use the sections below.
   and `webhook` (with `webhook test`) are beside them. In a script the
   helpers are `send_imessage(to, text)`, `list_imessages()` and
   `wait_for_imessage()`, which waits for a one-time code or a reply. Only a
-  status of `delivered` was seen to arrive, and `sent` is not a failure:
-  never send it again to make sure. The rules are **iMessage on a cloud
-  iPhone** in the skill.
+  status of `delivered` was seen to arrive, and `sent`, what a send answers
+  when the phone hands the message to Messages, is not a failure: never send
+  it again to make sure. `list` shows it `delivered` once that is seen, and
+  `send --wait-for-delivery` waits for that. The rules are **iMessage on a
+  cloud iPhone** in the skill.
 
 No uv? `pip install phone-harness` works too. Upgrade that install with
 `pip install -U phone-harness` (what `phone-harness update` prints for it).

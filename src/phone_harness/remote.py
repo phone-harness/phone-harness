@@ -228,7 +228,8 @@ class Remote(Backend):
         # not go through _op, which asks the phone its state after a 409 and
         # would call any of those a locked screen (see _locked). The answer
         # can take the whole wait, and the seconds the phone needs before it.
-        # With no wait given the service chooses one, 30 seconds at the most.
+        # With no wait given it answers when the phone hands the message to
+        # Messages; the timeout still allows for the longest wait, 30 seconds.
         kw = {"to": to, "text": text, **({} if wait_seconds is None else {"wait_seconds": wait_seconds})}
         answer = self._call("POST", "/op", {"op": "imessage.send", "kw": kw},
                             timeout=(30 if wait_seconds is None else wait_seconds) + 45)

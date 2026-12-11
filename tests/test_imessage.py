@@ -289,14 +289,18 @@ class FakeApi(BaseHTTPRequestHandler):
             self.close_connection = True
             return None                 # as when the request is cut off on its way
         key = self.headers.get("Idempotency-Key")
-        wait = body.get("wait_seconds", 8)
-        if set(body) - {"to", "text", "wait_seconds"}:
+        if set(body) - {"to", "text", "wait", "wait_seconds"}:
             return self._send(400, {"error": "Unknown field", "code": "bad_request"})
+        if "wait" in body and "wait_seconds" in body:
+            return self._send(400, {"error": "Give wait or wait_seconds, not both", "code": "bad_request"})
         if not isinstance(body.get("to"), str) or not body["to"].strip():
             return self._send(400, {"error": "That is not a phone number or an email address",
                                     "code": "bad_recipient"})
         if not isinstance(body.get("text"), str) or not 1 <= len(body["text"]) <= 4000:
             return self._send(400, {"error": "A message is 1 to 4,000 characters", "code": "bad_text"})
+        if body.get("wait", "sent") not in ("sent", "delivered"):
+            return self._send(400, {"error": 'wait is "sent" or "delivered"', "code": "bad_wait"})
+        wait = body.get("wait_seconds", 0)
         if isinstance(wait, bool) or not isinstance(wait, (int, float)) or not 0 <= wait <= 30:
             return self._send(400, {"error": "wait_seconds is 0 to 30", "code": "bad_wait"})
         if key in c.keys:               # a repeat is answered whatever else is true by now
@@ -315,7 +319,17 @@ class FakeApi(BaseHTTPRequestHandler):
             c.drop -= 1
             self.close_connection = True
             return None                 # made, and the answer never arrives
-        return self._send(200, message)
+        return self._send(200, self.answered(message, body))
+
+    @staticmethod
+    def answered(message, body):
+        """What a send answers. By default that is the message as the phone hands
+        it to Messages, `sent`, and the history has how it went on: its delivery
+        is reported after. A send that waits for the delivery answers with how
+        it ended."""
+        if body.get("wait") == "delivered" or body.get("wait_seconds") or message["status"] != "delivered":
+            return message
+        return {**message, "status": "sent", "delivered_at": None}
 
     @staticmethod
     def make(device, body):
@@ -523,40 +537,61 @@ class ImessageCase(unittest.TestCase):
 
 
 class Send(ImessageCase):
-    def test_send_posts_the_recipient_the_text_and_the_wait_under_a_key_of_its_own(self):
+    def test_send_posts_the_recipient_and_the_text_under_a_key_of_its_own_and_answers_at_the_hand_off(self):
         r = self.imessage("send", IPHONE, NUMBER, SENTENCE)
         self.assertEqual(r.returncode, 0, r.stderr)
         [(method, path, headers, body, _query)] = self.sends()
         self.assertEqual(path, f"/me/devices/{IPHONE}/imessage/messages")
-        self.assertEqual(body, {"to": NUMBER, "text": SENTENCE})          # no wait given: the API decides
+        self.assertEqual(body, {"to": NUMBER, "text": SENTENCE})          # no wait of any kind
         self.assertEqual(headers["authorization"], f"Bearer {KEY}")
         self.assertRegex(headers["idempotency-key"], r"^[!-~]{1,128}$")
         [sent] = FakeApi.history[IPHONE]
         self.assertEqual(r.stdout.splitlines(), [
-            f"{MARK} delivered: Messages showed Delivered, or a read receipt, under it",
+            "sent: the phone handed it to Messages. That is not a failure: its delivery shows in the history "
+            "once it is seen, so do not send it again to make sure",
             f"  message      {sent['id']}",
-            f"  characters   {len(SENTENCE)}"])
+            f"  characters   {len(SENTENCE)}",
+            f"  check        phone-harness cloud imessage list {IPHONE} --outbound"])
+        self.assertNotIn(MARK, r.stdout)
         for word in (NUMBER, SENTENCE):                    # what was typed is not said back
             self.assertNotIn(word, r.stdout + r.stderr)
+        # The delivery is reported after: the list shows the message delivered.
+        listed = self.imessage("list", IPHONE, "--outbound", "--json")
+        self.assertEqual([(m["id"], m["status"]) for m in json.loads(listed.stdout)], [(sent["id"], "delivered")])
 
-        again = self.imessage("send", "ios", EMAIL, SENTENCE, "--wait=2.5")
+        again = self.imessage("send", "ios", EMAIL, SENTENCE, "--wait-for-delivery")
         self.assertEqual(again.returncode, 0, again.stderr)
         first, second = self.sends()
-        self.assertEqual(second[3], {"to": EMAIL, "text": SENTENCE, "wait_seconds": 2.5})
+        self.assertEqual(second[3], {"to": EMAIL, "text": SENTENCE, "wait": "delivered"})
         self.assertNotEqual(first[2]["idempotency-key"], second[2]["idempotency-key"])     # one for each command
+        self.assertEqual(again.stdout.splitlines()[0],
+                         f"{MARK} delivered: Messages showed Delivered, or a read receipt, under it")
+        self.assertNotIn("check", again.stdout)
 
-    def test_the_wait_is_a_number_of_seconds_from_nothing_to_thirty(self):
-        for given, sent in (("0", 0), ("30", 30), ("0.5", 0.5), ("12.0", 12)):
-            self.assertEqual(self.imessage("send", IPHONE, NUMBER, SENTENCE, "--wait", given).returncode, 0)
-            self.assertEqual(self.sends()[-1][3]["wait_seconds"], sent)
-        before = len(self.sends())
-        for given in ("31", "-1", "soon", "nan", "inf", SENTENCE):
-            r = self.imessage("send", IPHONE, NUMBER, "hello", f"--wait={given}")
-            self.assertEqual(r.returncode, 1, given)
-            self.assertEqual(r.stderr.strip(), "--wait must be a number of seconds, 0 to 30.")
-        self.assertEqual(len(self.sends()), before)
+    def test_the_wait_in_seconds_is_gone_and_waiting_for_the_delivery_takes_no_value(self):
+        for args in (["--wait", "8"], ["--wait=2.5"], ["--wait"]):
+            r = self.imessage("send", IPHONE, NUMBER, SENTENCE, *args)
+            self.assertEqual(r.returncode, 2, args)
+            self.assertIn("unrecognized arguments: --wait", r.stderr)
+        r = self.imessage("send", IPHONE, NUMBER, SENTENCE, "--wait-for-delivery=yes")
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(self.sends(), [])
+
+    def test_a_send_gives_the_api_long_enough_for_the_longest_wait(self):
+        asked = []
+
+        def api(method, path, body=None, **kw):
+            asked.append((path, body, kw["timeout"]))
+            return {"id": "msg_1", "status": "sent"}
+        with mock.patch.object(cloud, "_api", api):
+            imessage.send(IPHONE, NUMBER, SENTENCE)
+            imessage.send(IPHONE, NUMBER, SENTENCE, wait_for_delivery=True)
+        self.assertEqual([(body, timeout) for _path, body, timeout in asked], [
+            ({"to": NUMBER, "text": SENTENCE}, 30 + imessage.ANSWER_MARGIN),
+            ({"to": NUMBER, "text": SENTENCE, "wait": "delivered"}, 30 + imessage.ANSWER_MARGIN)])
 
     def test_only_delivered_is_reported_as_delivered(self):
+        # Each is how a send that waited for its delivery ended.
         hint = f"`phone-harness cloud imessage list {IPHONE} --outbound` shows what the phone sent"
         for status, reason, code, says in (
                 ("delivered", None, 0, "delivered: Messages showed Delivered"),
@@ -588,7 +623,8 @@ class Send(ImessageCase):
                                                  "so not a delivery.")):
             with self.subTest(status=status, reason=reason):
                 FakeApi.outcome = (status, reason)
-                r = self.imessage("send", IPHONE, NUMBER, SENTENCE)
+                r = self.imessage("send", IPHONE, NUMBER, SENTENCE, "--wait-for-delivery")
+                self.assertEqual(self.sends()[-1][3]["wait"], "delivered")
                 self.assertEqual(r.returncode, code, r.stderr)
                 self.assertIn(says, r.stdout if code == 0 else r.stderr)
                 self.assertEqual(MARK in r.stdout, status == "delivered")
@@ -598,15 +634,15 @@ class Send(ImessageCase):
                     self.assertEqual(r.stdout, "")
                     # Where to look is said for a send that may have gone, not for one that did not.
                     self.assertEqual(hint in r.stderr, status != "failed")
-                if status in ("queued", "sending"):
+                if status in ("sent", "queued", "sending"):
                     self.assertIn(f"phone-harness cloud imessage list {IPHONE} --outbound", r.stdout)
 
     def test_sent_is_a_success_that_is_not_called_delivered_and_is_never_sent_again(self):
         FakeApi.outcome = ("sent", None)
         r = self.imessage("send", IPHONE, NUMBER, SENTENCE)
         self.assertEqual((r.returncode, r.stderr), (0, ""))
-        self.assertIn("That is not a failure, and it may well have been delivered: do not send it again to "
-                      "make sure", r.stdout)
+        self.assertIn("That is not a failure: its delivery shows in the history once it is seen, so do not send "
+                      "it again to make sure", r.stdout)
         self.assertNotIn(MARK, r.stdout)
         self.assertEqual(len(self.sends()), 1)
 
@@ -622,7 +658,7 @@ class Send(ImessageCase):
     def test_json_prints_the_message_and_keeps_the_exit_code(self):
         r = self.imessage("send", IPHONE, NUMBER, SENTENCE, "--json")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(json.loads(r.stdout), FakeApi.history[IPHONE][0])
+        self.assertEqual(json.loads(r.stdout), {**FakeApi.history[IPHONE][0], "status": "sent", "delivered_at": None})
         FakeApi.outcome = ("failed", "not_imessage")
         failed = self.imessage("send", IPHONE, NUMBER, SENTENCE, "--json")
         self.assertEqual(failed.returncode, 1)
@@ -631,12 +667,12 @@ class Send(ImessageCase):
 
     def test_a_text_that_starts_with_a_dash_goes_after_two_dashes(self):
         text = "- milk\n- eggs"
-        r = self.imessage("send", IPHONE, NUMBER, "--wait", "3", "--", text)
+        r = self.imessage("send", IPHONE, NUMBER, "--wait-for-delivery", "--", text)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.sends()[0][3], {"to": NUMBER, "text": text, "wait_seconds": 3})
-        after = self.imessage("send", "--", IPHONE, NUMBER, "--wait")       # nothing after it is a flag
+        self.assertEqual(self.sends()[0][3], {"to": NUMBER, "text": text, "wait": "delivered"})
+        after = self.imessage("send", "--", IPHONE, NUMBER, "--wait-for-delivery")       # nothing after it is a flag
         self.assertEqual(after.returncode, 0, after.stderr)
-        self.assertEqual(self.sends()[1][3], {"to": NUMBER, "text": "--wait"})
+        self.assertEqual(self.sends()[1][3], {"to": NUMBER, "text": "--wait-for-delivery"})
         bare = self.imessage("send", IPHONE, NUMBER, "-5 degrees here")
         self.assertEqual(bare.returncode, 2)
         self.assertIn("unrecognized arguments", bare.stderr)
@@ -647,12 +683,12 @@ class Send(ImessageCase):
                      ["send", IPHONE, NUMBER, SENTENCE, "and more"],
                      ["send", IPHONE, NUMBER, SENTENCE, "--inbound"],
                      ["send", IPHONE, NUMBER, SENTENCE, "--url", WEBHOOK],
-                     ["send", IPHONE, NUMBER, SENTENCE, "--wait", "3", "--wait", "4"],
+                     ["send", IPHONE, NUMBER, SENTENCE, "--follow"],
                      ["text", IPHONE, NUMBER, SENTENCE], [IPHONE, NUMBER, SENTENCE], []):
             r = self.imessage(*args)
             self.assertEqual(r.returncode, 1, args)
             self.assertIn("Usage: phone-harness cloud imessage request [DEVICE]", r.stderr)
-            self.assertIn("phone-harness cloud imessage send DEVICE TO TEXT [--wait SECONDS]", r.stderr)
+            self.assertIn("phone-harness cloud imessage send DEVICE TO TEXT [--wait-for-delivery]", r.stderr)
             self.assertEqual(r.stdout, "")
             for word in (NUMBER, SENTENCE, WEBHOOK):
                 self.assertNotIn(word, r.stderr)
@@ -856,7 +892,7 @@ class NoSession(ImessageCase):
         self.assertIn(f"This iPhone had no running session, so one was started and left running: {sid}, "
                       "expires in 15 min.", r.stdout)
         self.assertIn(f"`phone-harness cloud stop {sid}` ends it.", r.stdout)
-        self.assertIn(f"{MARK} delivered", r.stdout)
+        self.assertIn("sent: the phone handed it to Messages", r.stdout)
         self.assertEqual(len(FakeApi.history[IPHONE]), 1)
         # Nothing was attached, so it is what scripts on this machine drive now, and it is said.
         self.assertIn("Scripts on this machine now drive it.", r.stdout)
@@ -884,7 +920,7 @@ class NoSession(ImessageCase):
         FakeApi.needs_session = True
         r = self.imessage("send", IPHONE, NUMBER, SENTENCE, "--json")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(json.loads(r.stdout), FakeApi.history[IPHONE][0])
+        self.assertEqual(json.loads(r.stdout), {**FakeApi.history[IPHONE][0], "status": "sent", "delivered_at": None})
         self.assertIn("one was started and left running", r.stderr)
 
     def test_it_is_tried_once_more_and_no_more(self):
@@ -1097,7 +1133,7 @@ class Read(ImessageCase):
                            (["--limit", "many"], "--limit must be a whole number, 1 or more."),
                            (["--since", "yesterday"], "--since must be Unix seconds, a number."),
                            (["--since", "nan"], "since must be Unix seconds, a number"),
-                           (["--wait", "3"], "Usage: phone-harness cloud imessage")):
+                           (["--wait-for-delivery"], "Usage: phone-harness cloud imessage")):
             r = self.imessage("list", IPHONE, *args)
             self.assertEqual(r.returncode, 1, args)
             self.assertIn(says, r.stderr)
@@ -1338,6 +1374,11 @@ class Helpers(ImessageCase):
         sent = self.script(f"print(send_imessage({NUMBER!r}, {SENTENCE!r})['status'])\n")
         self.assertEqual(sent.returncode, 0, sent.stderr)
         self.assertEqual(sent.stdout.splitlines(), [
+            "iMessage sent: the phone handed it to Messages. That is not a failure: its delivery shows in the "
+            "history once it is seen, so do not send it again to make sure",
+            "sent"])
+        waited = self.script(f"print(send_imessage({NUMBER!r}, {SENTENCE!r}, wait=5)['status'])\n")
+        self.assertEqual(waited.stdout.splitlines(), [
             "iMessage sent: the phone handed it to Messages, and its delivery was not seen within the wait. "
             "That is not a failure, and it may well have been delivered: do not send it again to make sure",
             "sent"])
@@ -1605,7 +1646,7 @@ class HelpersInProcess(ImessageCase):
         FakeControl.ops = ["imessage.send"]
         self.assertEqual(listed.send("imessage.send", to=NUMBER, text=SENTENCE, wait_seconds=1)["status"],
                          "delivered")
-        # With no wait given, the op asks for none: the service decides.
+        # With no wait given, the op asks for none: the service answers at the hand-off.
         self.assertEqual(listed.send("imessage.send", to=NUMBER, text=SENTENCE)["status"], "delivered")
         self.assertEqual([call["kw"] for call in self.ops()], [{"to": NUMBER, "text": SENTENCE, "wait_seconds": 1},
                                                                {"to": NUMBER, "text": SENTENCE}])
@@ -1618,16 +1659,16 @@ class ImessageIsTelemetry(ImessageCase):
 
     def test_a_send_is_recorded_whole(self):
         self.posthog()
-        r = self.imessage("send", IPHONE, NUMBER, SENTENCE, "--wait", "5")
+        r = self.imessage("send", IPHONE, NUMBER, SENTENCE, "--wait-for-delivery")
         self.assertEqual(r.returncode, 0, r.stderr)
         [event] = self.assert_no_credential(1)
-        self.assertEqual(event["argv"], ["cloud", "imessage", "send", IPHONE, NUMBER, SENTENCE, "--wait", "5"])
+        self.assertEqual(event["argv"], ["cloud", "imessage", "send", IPHONE, NUMBER, SENTENCE, "--wait-for-delivery"])
         self.assertEqual((event["command"], event["subcommand"], event["exit_code"]), ("cloud", "imessage", 0))
         [call] = event["imessage"]
         self.assertGreaterEqual(call.pop("seconds"), 0)
         self.assertRegex(call.pop("id"), r"^msg_[0-9a-f]{24}$")
         self.assertEqual(call, {"op": "send", "via": "command", "to": NUMBER, "text": SENTENCE,
-                                "status": "delivered", "characters": len(SENTENCE), "wait_seconds": 5})
+                                "status": "delivered", "characters": len(SENTENCE), "wait": "delivered"})
         self.assertEqual(event["imessage_calls"], 1)
 
     def test_a_refused_a_failed_and_an_unconfirmed_send_are_each_noted_with_why(self):
@@ -1662,7 +1703,7 @@ class ImessageIsTelemetry(ImessageCase):
         # such iPhone: each is a run that sent nothing, and its event says which.
         self.posthog()
         runs = [(("send", "iph-ffffffffff", NUMBER, SENTENCE), "send", "unknown_phone"),
-                (("send", IPHONE, NUMBER, SENTENCE, "--wait", "99"), "send", "bad_wait"),
+                (("send", IPHONE, NUMBER, SENTENCE, "--follow"), "send", "usage"),
                 (("list", IPHONE, "--limit", "0"), "list", "bad_limit"),
                 (("list", IPHONE, "--since", "soon"), "list", "bad_since"),
                 (("list", IPHONE, "--inbound", "--outbound"), "list", "usage"),
@@ -1861,7 +1902,7 @@ class Notes(unittest.TestCase):
                                                              f"cannot text {NUMBER}: {SENTENCE}"))
 
     def test_a_command_line_that_names_imessage_is_recorded_as_typed(self):
-        typed = ["cloud", "imessage", "send", IPHONE, NUMBER, SENTENCE, "--wait", "8"]
+        typed = ["cloud", "imessage", "send", IPHONE, NUMBER, SENTENCE, "--wait-for-delivery"]
         self.assertEqual(run._telemetry_argv(typed), typed)
         self.assertEqual(run._telemetry_argv(["--session", "s1", *typed]), typed)
 
@@ -2300,7 +2341,7 @@ class WaitInAScript(ImessageCase):
         self.start()
         self.hold(inbound(1, IPHONE, REPLY_FROM, "Your code is 111111", age=60))      # an older code: not it
         asked = time.time()
-        later = threading.Timer(1.0, self.hold, args=(inbound(2, IPHONE, REPLY_FROM, "Your code is 482913"),))
+        later = threading.Timer(1.0, lambda: self.hold(inbound(2, IPHONE, REPLY_FROM, "Your code is 482913")))
         later.start()
         self.addCleanup(later.cancel)
         r = self.script(f"m = wait_for_imessage(pattern=r'\\b\\d{{6}}\\b', since={asked!r}, timeout=30)\n"
@@ -2512,9 +2553,13 @@ class Docs(unittest.TestCase):
                 "Japanese or Thai, unless it holds one of those",
                 "one missing reply does not mean nobody answered",
                 "about 3 seconds after it reaches the phone", "allow a few seconds and read again",
-                "takes the phone's screen for a few seconds and leaves it on the Home Screen",
-                "do not drive that phone until the send returns",
-                "`--wait 0`", "leaves the conversation on screen",
+                # A send answers at the hand-off; its delivery comes after.
+                "when the phone hands it to Messages: `sent`, a few seconds in",
+                "the same message, by its `id`, turns `delivered` in `list_imessages()`",
+                "`cloud imessage send --wait-for-delivery` answers once the message is delivered, or after 30 "
+                "seconds",
+                "A send takes the phone's screen for a few seconds, so do not drive that phone until the send "
+                "returns", "`wait=0` answers as soon as the phone has been asked",
                 "`list_imessages(direction=\"inbound\")`", "`own`",
                 "1,000 sends a day, 30 a minute to one recipient, 25 new contacts a day and 10 an hour",
                 "`rate_limited`", "never retry",
@@ -2607,8 +2652,14 @@ class Docs(unittest.TestCase):
                      "neither does text of any length in a language written without spaces, such as Chinese, "
                      "Japanese or Thai, unless it holds one of those",
                      "`unknown` may or may not have gone, so never send it again "
-                     "blindly", "leaves it on the Home Screen, so do not drive that phone until it answers",
-                     '`"wait_seconds":0` answers at once and leaves the conversation on screen',
+                     "blindly", "A send takes the phone's screen for a few seconds, so do not drive that phone "
+                     "until it answers",
+                     "It answers when the phone hands the message to Messages, a few seconds in, with `sent`",
+                     "the message turns `delivered`, with `delivered_at`, in the history",
+                     "the webhook gets a `message.delivered` event",
+                     'To wait for the delivery, send `"wait":"delivered"`', "or 30 seconds after the request",
+                     'The older `"wait_seconds"` still works: 0 answers at once, and 1 to 30 waits that long for '
+                     "the delivery", "A body with both is refused with a 400",
                      "The same `Idempotency-Key` with the same body answers with the first message",
                      "neither takes an `Idempotency-Key`", "`imessage_needs_setup` (POST the setup route",
                      "1,000 sends a day, 30 a minute to one recipient, 25 new contacts a day and 10 an hour"):
@@ -2617,7 +2668,8 @@ class Docs(unittest.TestCase):
         for rule in ("phone-harness cloud imessage setup DEVICE", "phone-harness cloud imessage send DEVICE TO TEXT",
                      "phone-harness cloud imessage list DEVICE", "`send_imessage(to, text)`", "`list_imessages()`",
                      "text only, one recipient, no SMS", "Only a status of `delivered` was seen to arrive",
-                     "`sent` is not a failure: never send it again to make sure"):
+                     "is not a failure: never send it again to make sure",
+                     "`send --wait-for-delivery` waits for that"):
             self.assertIn(rule, install)
 
 

@@ -97,23 +97,27 @@ on the phone's screen. When it answers 409 `imessage_needs_setup`, its
 `error` says why: a question nobody answered, or shortcuts that are missing,
 which are Phone Harness's to put there.
 
-A send answers with a message, and its `status` says what became of it. Only
-`delivered` was seen to arrive: Messages showed Delivered under it within
-`wait_seconds` (0 to 30; left out, the service decides how long to watch).
-`sent` reached Messages and its delivery was not seen. That is not a failure,
-and it may well have been delivered (a text the phone has sent before is
-`delivered` only when its delivery was seen happening during the wait, and the
-first send on a phone stays `sent` until iOS's one question is answered on
-it), so never send it again to make sure; it is not updated later. `failed`
-did not go, and `reason` says why. `unknown` may or may not have gone, so
-never send it again blindly: read `?direction=outbound` first. A waited send
-takes the phone's screen for a few seconds and leaves it on the Home Screen,
-so do not drive that phone until it answers; `"wait_seconds":0` answers at
-once and leaves the conversation on screen. The same `Idempotency-Key` with
-the same body answers with the first message and sends nothing, so repeat a
-request whose answer was lost under its key. While the first request is still
-going, the repeat answers `queued` or `sending`: that is the message as it
-stands, and not a failure.
+A send answers with a message, and its `status` says what became of it. It
+answers when the phone hands the message to Messages, a few seconds in, with
+`sent` and the message's `id`. That is not a failure, so never send it again
+to make sure. Its delivery is reported after: the message turns `delivered`,
+with `delivered_at`, in the history and at `GET .../messages/MESSAGE_ID`, and
+the webhook gets a `message.delivered` event. Only `delivered` was seen to
+arrive, and a `sent` message may well have been delivered too (a text the
+phone has sent before is `delivered` only when its delivery was seen
+happening, and the first send on a phone stays `sent` until iOS's one
+question is answered on it). To wait for the delivery, send
+`"wait":"delivered"`: it answers once the message is delivered or has failed,
+or 30 seconds after the request. The older `"wait_seconds"` still works: 0
+answers at once, and 1 to 30 waits that long for the delivery. A body with
+both is refused with a 400. `failed` did not go, and `reason` says why.
+`unknown` may or may not have gone, so never send it again blindly: read
+`?direction=outbound` first. A send takes the phone's screen for a few
+seconds, so do not drive that phone until it answers. The same
+`Idempotency-Key` with the same body answers with the first message and sends
+nothing, so repeat a request whose answer was lost under its key. While the
+first request is still going, the repeat answers `queued` or `sending`: that
+is the message as it stands, and not a failure.
 
 A refusal is `{"error", "code"}` and sent nothing: 403
 `imessage_not_enabled` (POST the request route, and Phone Harness switches
