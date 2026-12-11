@@ -2473,18 +2473,21 @@ def _dispatch(args):
     pinned = _option(args, "--session")
     if pinned:
         os.environ["PHONE_HARNESS_SESSION"] = pinned
-    if not args:
-        return _status(args)
-    if args[0] in ("-h", "--help"):
-        print(CLI_USAGE)
-        return 0
-    fn = _COMMANDS.get(args[0])
-    if fn is None:
-        print(CLI_USAGE)
-        return 2
-    term.reject_unknown_flags(_cloud_parsers()[args[0]], args[1:])
     try:
+        if not args:
+            return _status(args)
+        if args[0] in ("-h", "--help"):
+            print(CLI_USAGE)
+            return 0
+        fn = _COMMANDS.get(args[0])
+        if fn is None:
+            print(CLI_USAGE)
+            return 2
+        term.reject_unknown_flags(_cloud_parsers()[args[0]], args[1:])
         return fn(args[1:])
+    except CloudPhoneError as e:
+        print(term.err(str(e)), file=sys.stderr)
+        return 1
     except CloudError as e:
         print(term.err(_explain(e)), file=sys.stderr)
         return 1

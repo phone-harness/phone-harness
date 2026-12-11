@@ -245,6 +245,7 @@ export class RunRecord {
   }
 
   note(table: ProcessTable): void {
+    if (!this.running()) return;
     for (const pid of descendants([this.rootPid], table)) {
       const proc = table.get(pid);
       if (proc && !this.seen.has(pid)) this.seen.set(pid, proc.started);
@@ -253,7 +254,8 @@ export class RunRecord {
 
   /** The run's live processes, found before anything is killed so no child is orphaned first. */
   async live(table: ProcessTable): Promise<Set<number>> {
-    const roots = new Set<number>([this.rootPid, ...(await markedPids(this.marker))]);
+    const roots = new Set<number>(await markedPids(this.marker));
+    if (this.running()) roots.add(this.rootPid);
     for (const [pid, started] of this.seen) {
       if (table.get(pid)?.started === started) roots.add(pid);
     }
@@ -275,8 +277,12 @@ export async function stopRun(record: RunRecord): Promise<boolean> {
     record.note(table);
     const targets = await record.live(table);
     const ownGroup = table.get(process.pid)?.pgid;
-    const groups = new Set<number>([record.rootPid]);
-    for (const pid of targets) groups.add(table.get(pid)?.pgid ?? record.rootPid);
+    const groups = new Set<number>();
+    if (record.running()) groups.add(record.rootPid);
+    for (const pid of targets) {
+      const pgid = table.get(pid)?.pgid;
+      if (pgid !== undefined) groups.add(pgid);
+    }
     for (const group of groups) {
       if (group <= 1 || group === ownGroup) continue;
       try {
@@ -292,7 +298,7 @@ export async function stopRun(record: RunRecord): Promise<boolean> {
         // Already gone.
       }
     }
-    if (targets.size === 0 && round > 0) return true;
+    if (table.size > 0 && targets.size === 0 && round > 0) return true;
     await new Promise((resolve) => setTimeout(resolve, KILL_ROUND_MS));
   }
   return false;
