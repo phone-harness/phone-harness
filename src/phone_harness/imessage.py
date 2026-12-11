@@ -1,13 +1,18 @@
 """iMessage on a cloud iPhone: the client behind `phone-harness cloud imessage`
-and the `send_imessage` / `list_imessages` helpers.
+and the `send_imessage` / `list_imessages` / `wait_for_imessage` helpers.
 
 Phone Harness Cloud sends an iMessage from a cloud iPhone and keeps what that
 phone sends and receives. It is iMessage only, with no SMS: one recipient,
-plain text. Phone Harness switches it on for a phone and puts on the phone
-what it needs (the shortcuts PH Send, PH Setup and PH Receive, and the
-Messages automation PH Hook). Nothing here does either, and nobody builds
-them. Then setup is run once, which pairs the phone with the service.
+plain text. It is off until it is requested for the phone. Then Phone Harness
+switches it on for that phone, free, and puts on the phone what it needs (the
+shortcuts PH Send, PH Setup and PH Receive, and the Messages automation PH
+Hook). Nothing here does either, and nobody builds them. Then setup is run
+once, which pairs the phone with the service. Recipients see a message come
+from the phone's number when it has an eSIM line, and otherwise from its
+Apple Account's email address.
 
+request    ask Phone Harness to switch iMessage on for the phone. Asking again
+           while a request is pending is the same request.
 setup      pair the phone with the service. It needs a running session, takes
            about five seconds (up to about half a minute when the phone does
            not answer) and leaves the phone on its Home Screen. While it runs
@@ -30,9 +35,16 @@ messages   the phone's history, newest first: what went through the API, and
            written without spaces (Chinese, Japanese, Thai) may not, whatever
            its length. A phone that iMessage is not on for has an empty
            history, and that is not an error.
-status     whether iMessage is on for the phone, with its caps and its use.
-           A phone it is not on for says so as its state, `not_enabled`.
+watch      the messages that arrive from now on (or after a time), each once,
+           oldest first: the history read every few seconds. A one-time code
+           holds digits, so it arrives. `follow` is the command's way to
+           print them, and `wait_for_imessage` waits for the first that
+           matches.
+status     whether iMessage is on for the phone, or requested, who recipients
+           see messages come from, its caps and its use. A phone it is not on
+           for says so as its state, `not_enabled`.
 configure  where inbound messages are POSTed (the webhook).
+test_webhook  one signed test event to that webhook, now, and what it answered.
 
 A command names its phone, so it uses the device routes
 (`/me/devices/ID/imessage`). A script's helper is for the phone the script is
@@ -47,6 +59,7 @@ recipient or a text, and the API's never do: an error is shown to whoever ran
 the command, and it says what to do.
 """
 import math
+import re
 import time
 import urllib.parse
 import uuid
@@ -57,29 +70,52 @@ from .transport import Unsupported
 
 MAX_TEXT = 4000         # characters in one message
 MAX_WAIT = 30           # seconds the API will watch for what became of one
-DEFAULT_WAIT = 8
+# A send answers when the phone hands the message to Messages, unless it asks
+# to wait for the delivery. The helper's `wait` is the older way to ask, and
+# goes as `wait_seconds` only when its caller gives one.
+MAX_NOTE = 500          # characters of what a request says it is for
 PAGE = 100              # the most messages one read returns
+FOLLOW_EVERY = 3        # seconds between reads when following what arrives
+FOLLOW_EVERY_LEAST = 1  # and the shortest a person may ask for
+FOLLOW_EVERY_MOST = 3600
+# Each read reaches back this many seconds past the newest message it has
+# seen, and skips what it has already given. A message's time is set as it is
+# written, so one can become readable a moment after a newer one has been
+# read; reading only after the newest would skip it.
+FOLLOW_OVERLAP = 10
+FOLLOW_PAUSE_MOST = 30  # the longest a read that failed waits before the next
+WAIT_FOR = 120          # seconds wait_for_imessage waits, unless told otherwise
+# The states in which nothing can arrive: iMessage closed on the service, not
+# switched on for the phone, or switched on and the phone not set up yet.
+# Paused stops sending only.
+NOTHING_ARRIVES = ("unavailable", "not_enabled", "needs_setup")
 ANSWER_MARGIN = 45      # seconds past the wait before an answer is given up on
 SETUP_TIMEOUT = 60      # setup takes about five seconds, and about 30 when the phone does not answer
 BUSY_WAIT = 2           # seconds to wait out `imessage_busy` when the API names none
 BUSY_WAIT_MOST = 10     # and the longest it is waited out; past that it is the caller's to retry
 
 # What a message's `status` means. Only the first was seen to arrive. `sent`
-# is not a failure: a delivery is only said of what was seen, so a text this
-# phone has sent before (an older copy of it can have Delivered under it) and
-# the first send on a phone can stay `sent` and have arrived all the same.
-# `queued` and `sending` are still going: the answer to a short wait, and to a
-# request repeated under its Idempotency-Key while the first is in flight.
+# is what a send answers by default, when the phone hands the message to
+# Messages, and its delivery is reported after, in the history. It is not a
+# failure: a delivery is only said of what was seen, so a text this phone has
+# sent before (an older copy of it can have Delivered under it) and the first
+# send on a phone can stay `sent` and have arrived all the same. `queued` and
+# `sending` are still going: the answer to a short wait, and to a request
+# repeated under its Idempotency-Key while the first is in flight.
 STATUS = {
     "delivered": "Messages showed Delivered, or a read receipt, under it",
-    "sent": ("the phone handed it to Messages, and its delivery was not seen within the wait. That is "
-             "not a failure, and it may well have been delivered: do not send it again to make sure"),
+    "sent": ("the phone handed it to Messages. That is not a failure: its delivery shows in the history "
+             "once it is seen, so do not send it again to make sure"),
     "failed": "it did not go",
     "unknown": ("the phone took the message and nothing more could be confirmed; do not send it "
                 "again blindly"),
     "queued": "still going; the phone has been asked and has not picked the message up yet",
     "sending": "still going; the phone has picked the message up and has not finished",
 }
+# `sent` after a wait for the delivery: none was seen before the wait ended.
+SENT_AFTER_WAIT = ("the phone handed it to Messages, and its delivery was not seen within the wait. That "
+                   "is not a failure, and it may well have been delivered: do not send it again to make "
+                   "sure")
 # Why a `failed` one did not go. A reason that is not here is still a failure.
 # The shortcuts are Phone Harness's to put on a phone; nobody builds them.
 REASONS = {
@@ -106,6 +142,19 @@ LIMITS = {
     "sends_per_recipient_per_minute": "sends a minute to one recipient",
     "new_contacts_per_day": "new contacts a day",
     "new_contacts_per_hour": "new contacts an hour",
+}
+# Why a webhook test was not delivered, by its `code`: the words a real
+# event's attempt ends with. A code that is not here is printed as it is.
+NOT_DELIVERED = {
+    "unresolved": "its host name did not resolve",
+    "not_public": "it is not a public address, and only public ones are posted to",
+    "bad_url": "it is not an address Phone Harness can post to",
+    "tls": "the secure connection to it failed; check its certificate",
+    "timeout": "it did not answer in time (10 seconds a step, 20 in all)",
+    "unreachable": "it could not be reached",
+    "redirect": "it answered with a redirect, and redirects are not followed",
+    "refused": "it answered with an error",
+    "error": "it answered with a server error",
 }
 # The API's 404 for a phone that is not this account's. It may or may not
 # carry a code. A 404 with neither this sentence nor a code is an API from
@@ -134,14 +183,22 @@ class ImessageError(RuntimeError):
         self.code, self.status, self.retry_after, self.limit = code, status, retry_after, limit
 
 
-def outcome(message):
+class ImessageTimeout(ImessageError, TimeoutError):
+    """wait_for_imessage's time ran out before a message that matches arrived.
+    Its `code` is `timeout`, and `except TimeoutError` catches it too."""
+
+
+def outcome(message, waited=False):
     """What became of a sent message: its status, then what that means, and
     what to do about a failure that has a remedy. Only `delivered` says that
-    it was seen to arrive, and `sent` says not to send it again."""
+    it was seen to arrive, and `sent` says not to send it again. `waited` is
+    whether the send waited for the delivery."""
     status, reason = message.get("status"), message.get("reason")
     if status == "failed":
         return (f"failed: {REASONS.get(reason, STATUS['failed'])}" + (f" ({reason})" if reason else "")
                 + (f". {REMEDIES[reason]}" if reason in REMEDIES else ""))
+    if status == "sent" and waited:
+        return f"sent: {SENT_AFTER_WAIT}"
     return f"{status}: {STATUS.get(status, 'not a status this version knows, so not a delivery')}"
 
 
@@ -212,10 +269,12 @@ def _unconfirmed(why, device="DEVICE"):
                          f"blindly: {_history(device)}.", code="unconfirmed")
 
 
-def explain(e, device="DEVICE", sending=False, pairing=False):
+def explain(e, device="DEVICE", sending=False, pairing=False, asking=False, missing=None):
     """An HTTP refusal of an iMessage call, as what to do next. `e` has a
     `status`, and a `code` and `body` when the answer gave them. `sending` is
-    a refused send, and `pairing` a refused setup.
+    a refused send, `pairing` a refused setup and `asking` a refused request
+    to switch iMessage on. `missing` is what to say when the API has no such
+    route, for a route newer than iMessage itself.
 
     The API's `error` is a sentence written for a customer and never repeats a
     recipient or a text, so it is shown as it is; its `code` decides what is
@@ -228,21 +287,26 @@ def explain(e, device="DEVICE", sending=False, pairing=False):
         if e.status == 401 or code == "account_blocked":
             return cloud._explain(e)
         if e.status == 404 and not code and str(e).strip().rstrip(".").lower() != NO_SUCH_IPHONE.lower():
-            return f"{cloud._target('API')} has no iMessage yet, so nothing was sent, read or changed."
+            return missing or f"{cloud._target('API')} has no iMessage yet, so nothing was sent, read or changed."
     said = str(e).rstrip(".")
     if not code and e.status not in _REFUSALS:
         # Not one of the API's refusals, so nothing says the message stayed here.
         return f"{said} (HTTP {e.status})." + (
             f" It is not known whether the message went. Do not send it again blindly: {_history(device)}."
-            if sending else "")
-    said += ". Nothing was sent." if sending else "."
+            if sending else " Asking again is safe: a phone that is already requested is not asked for twice."
+            if asking else "")
+    said += ". Nothing was sent." if sending else ". Nothing was requested." if asking else "."
     status = f"`phone-harness cloud imessage status {device}`"
     retry = _retry_after(e)
     again = f" Try again in {_span(retry)}." if retry else ""
     if e.status == 404:
         return f"{said} `phone-harness cloud ls` lists this account's phones."
     if code == "imessage_not_enabled":
-        return f"{said} Phone Harness switches iMessage on for a phone; it cannot be switched on from here."
+        return f"{said} `phone-harness cloud imessage request {device}` asks Phone Harness to switch it on, free."
+    if code == "imessage_already_enabled":
+        return f"{said} There is nothing to request: {status} says where it stands."
+    if code == "no_webhook":
+        return f"{said} Set one first: `phone-harness cloud imessage webhook {device} --url https://...`."
     if code == "imessage_needs_setup":
         return f"{said} Run `phone-harness cloud imessage setup {device}` once, then send again."
     if code == "imessage_paused":
@@ -256,9 +320,10 @@ def explain(e, device="DEVICE", sending=False, pairing=False):
     return said + again
 
 
-def _refusal(e, device="DEVICE", sending=False, pairing=False):
+def _refusal(e, device="DEVICE", sending=False, pairing=False, asking=False, missing=None):
     body = getattr(e, "body", None)
-    return ImessageError(explain(e, device=device, sending=sending, pairing=pairing),
+    return ImessageError(explain(e, device=device, sending=sending, pairing=pairing, asking=asking,
+                                 missing=missing),
                          code=getattr(e, "code", None), status=e.status, retry_after=_retry_after(e),
                          limit=body.get("limit") if isinstance(body, dict) else None)
 
@@ -279,19 +344,21 @@ def _once_more_if_busy(call):
 
 # --- the device routes ----------------------------------------------------------
 
-def _ask(method, tail, body=None, device="DEVICE", sending=False, pairing=False, **kw):
+def _ask(method, tail, body=None, device="DEVICE", sending=False, pairing=False, asking=False, missing=None,
+         **kw):
     """`cloud._api` for one of a phone's iMessage routes. A refusal is an
     ImessageError that says what to do next; OSError when no answer came."""
     path = f"/me/devices/{urllib.parse.quote(str(device), safe='')}/imessage{tail}"
     try:
         return cloud._api(method, path, body, **kw)
     except cloud.CloudError as e:
-        raise _refusal(e, device=device, sending=sending, pairing=pairing) from None
+        raise _refusal(e, device=device, sending=sending, pairing=pairing, asking=asking,
+                       missing=missing) from None
 
 
 def _checked(to, text, wait):
     """The three things a send is made of, or an ImessageError that says which
-    one is wrong without repeating it."""
+    one is wrong without repeating it. A wait of None is the API's to choose."""
     if not isinstance(to, str) or not to.strip():
         raise ImessageError("the recipient must be one phone number (+14155550123) or one email address",
                             code="bad_recipient")
@@ -299,9 +366,15 @@ def _checked(to, text, wait):
         raise ImessageError(f"the text must be 1 to {MAX_TEXT:,} characters of plain text", code="bad_text")
     if len(text) > MAX_TEXT:
         raise ImessageError(f"the text is {len(text):,} characters; the most is {MAX_TEXT:,}", code="bad_text")
-    if isinstance(wait, bool) or not isinstance(wait, (int, float)) or not 0 <= wait <= MAX_WAIT:
+    if wait is not None and (isinstance(wait, bool) or not isinstance(wait, (int, float))
+                             or not 0 <= wait <= MAX_WAIT):
         raise ImessageError(f"the wait must be 0 to {MAX_WAIT} seconds", code="bad_wait")
     return to.strip(), text, wait
+
+
+def _sending(to, text, wait):
+    """What a send asks for: `wait_seconds` only when the caller gave one."""
+    return {"to": to, "text": text, **({} if wait is None else {"wait_seconds": wait})}
 
 
 def _message(answer, device="DEVICE"):
@@ -310,9 +383,13 @@ def _message(answer, device="DEVICE"):
     return answer
 
 
-def send(device_id, to, text, wait=DEFAULT_WAIT, key=None):
+def send(device_id, to, text, wait_for_delivery=False, key=None):
     """One iMessage from the iPhone `device_id`, by its device route. -> the
     message; its `status` says what became of it.
+
+    The API answers when the phone hands the message to Messages, `sent`, and
+    reports the delivery after, in the history. `wait_for_delivery` asks it
+    to answer once the message is delivered instead, or after 30 seconds.
 
     `key` is the request's Idempotency-Key. The API answers a second request
     under the same key and body with the first message and sends nothing, so
@@ -323,14 +400,14 @@ def send(device_id, to, text, wait=DEFAULT_WAIT, key=None):
     was sent; ImessageError `unconfirmed` when no answer says whether it went,
     which a refusal that comes after a lost answer does not say either."""
     with _noted("send", via="command", characters=_characters(text), to=to, text=text) as facts:
-        to, text, wait = _checked(to, text, wait)
-        facts["wait_seconds"] = wait
-        body = {"to": to, "text": text, "wait_seconds": wait}
+        to, text, _ = _checked(to, text, None)
+        facts["wait"] = "delivered" if wait_for_delivery else None
+        body = {"to": to, "text": text, **({"wait": "delivered"} if wait_for_delivery else {})}
         headers = {"Idempotency-Key": key or uuid.uuid4().hex}
 
         def ask():
             return _ask("POST", "/messages", body, device=device_id, sending=True, headers=headers,
-                        timeout=wait + ANSWER_MARGIN)
+                        timeout=MAX_WAIT + ANSWER_MARGIN)
 
         lost = []
 
@@ -362,32 +439,44 @@ def send(device_id, to, text, wait=DEFAULT_WAIT, key=None):
     return message
 
 
+def _since_checked(since):
+    if since is not None and (isinstance(since, bool) or not isinstance(since, (int, float))
+                              or not math.isfinite(since)):
+        raise ImessageError("since must be Unix seconds, a number", code="invalid")
+    return since
+
+
 def _listing(limit, direction, since):
     """`limit` and the query a read is made with, or an ImessageError."""
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
         raise ImessageError("limit must be a whole number, 1 or more", code="invalid")
     if direction not in (None, "inbound", "outbound"):
         raise ImessageError('direction must be "inbound", "outbound" or None', code="invalid")
-    if since is not None and (isinstance(since, bool) or not isinstance(since, (int, float))
-                              or not math.isfinite(since)):
-        raise ImessageError("since must be Unix seconds, a number", code="invalid")
-    query = {"direction": direction, "since": since}
+    query = {"direction": direction, "since": _since_checked(since)}
     return limit, {name: value for name, value in query.items() if value is not None}
 
 
-def _read(device_id, limit, query):
-    """At most `limit` messages of the iPhone `device_id`, newest first, read a
-    page at a time."""
-    found, cursor = [], None
-    while len(found) < limit:
-        ask = {"limit": min(PAGE, limit - len(found)), **query, **({"cursor": cursor} if cursor else {})}
+def _pages(device_id, query, most=None):
+    """The messages of the iPhone `device_id` that `query` finds, newest first,
+    read a page at a time: at most `most` of them, or every one."""
+    given, cursor = 0, None
+    while most is None or given < most:
+        size = PAGE if most is None else min(PAGE, most - given)
+        ask = {"limit": size, **query, **({"cursor": cursor} if cursor else {})}
         page = _ask("GET", "/messages?" + urllib.parse.urlencode(ask), device=device_id)
         rows = page.get("messages") if isinstance(page, dict) else None
-        found += [row for row in rows or [] if isinstance(row, dict)]
+        for row in rows or []:
+            if isinstance(row, dict) and (most is None or given < most):
+                given += 1
+                yield row
         cursor = page.get("next_cursor") if isinstance(page, dict) else None
         if not cursor or not rows:
-            break
-    return found[:limit]
+            return
+
+
+def _read(device_id, limit, query):
+    """At most `limit` messages of the iPhone `device_id`, newest first."""
+    return list(_pages(device_id, query, most=limit))
 
 
 def messages(device_id, limit=20, direction=None, since=None):
@@ -447,6 +536,190 @@ def configure(device_id, **changes):
     return answer
 
 
+def test_webhook(device_id):
+    """Send one test event to the webhook of the iPhone `device_id` now: one
+    attempt, signed and sent exactly like a real event, with the type
+    `webhook.test` and a made-up message. -> what became of it, {delivered,
+    http_status, code, duration_ms, event}. ImessageError `no_webhook` when
+    the phone has no webhook, and `imessage_not_enabled` when iMessage is not
+    switched on for it."""
+    with _noted("webhook", via="command", action="test") as facts:
+        answer = _ask("POST", "/webhook/test", device=device_id,
+                      missing=f"{cloud._target('API')} cannot send a test event yet, so none was sent.")
+        if not isinstance(answer, dict) or not isinstance(answer.get("delivered"), bool):
+            raise ImessageError(f"{cloud._target('API')} answered with something that is not a webhook test.")
+        facts.update(delivered=answer["delivered"], code=answer.get("code"),
+                     receiver_status=answer.get("http_status"), duration_ms=answer.get("duration_ms"))
+    return answer
+
+
+def _note_checked(note):
+    """What a request says it is for: None, or text of at most MAX_NOTE characters."""
+    if note is None:
+        return None
+    if not isinstance(note, str):
+        raise ImessageError(f"the note must be text, at most {MAX_NOTE} characters", code="bad_note")
+    note = note.strip()
+    if len(note) > MAX_NOTE:
+        raise ImessageError(f"the note is {len(note):,} characters; the most is {MAX_NOTE}", code="bad_note")
+    return note or None
+
+
+def request(device_id, note=None):
+    """Ask Phone Harness to switch iMessage on for the iPhone `device_id`;
+    `note` says what it is for. -> (the status object, made). `made` is False
+    when a request was already pending: that one stands, and nothing new was
+    asked. ImessageError `imessage_already_enabled` when iMessage is already
+    switched on, and `imessage_unavailable` when the service has it closed."""
+    with _noted("request", via="command", note=note) as facts:
+        note = _note_checked(note)
+        answered = {}
+        answer = _settings(_ask("POST", "/request", {"note": note} if note else {}, device=device_id,
+                                asking=True, answered=answered,
+                                missing=f"{cloud._target('API')} does not take a request for iMessage yet, so "
+                                        "nothing was requested."))
+        made = answered.get("status") != 200       # 202 for a request made now, 200 for one already pending
+        facts.update(state=answer["state"], made=made)
+    return answer, made
+
+
+# --- what arrives ---------------------------------------------------------------
+
+def _created(row):
+    """When a message was made, in Unix seconds, or None."""
+    at = row.get("created_at")
+    if isinstance(at, bool) or not isinstance(at, (int, float)) or not math.isfinite(at):
+        return None
+    return at
+
+
+def _passing(error):
+    """Whether a read that failed may well work when it is made again in a
+    moment: no answer came, reads are capped for now, or the service is in
+    trouble. iMessage closed on the service is not passing, and neither is any
+    other refusal."""
+    if isinstance(error, ImessageError):
+        return error.code != "imessage_unavailable" and (error.status == 429 or (error.status or 0) >= 500)
+    return isinstance(error, OSError)
+
+
+def watch(device_id, direction=None, since=None, every=FOLLOW_EVERY, until=None, note=None):
+    """Each message of the iPhone `device_id` made after `since` (Unix
+    seconds), once, oldest first, as it arrives. With `since` None it is each
+    message that was not in the history at the first read that worked.
+    `direction` is "inbound", "outbound" or None for both.
+
+    The history is read every `every` seconds, and through every page, so
+    nothing is skipped however many arrive between two reads. A read asks for
+    what was made after the newest message seen, less FOLLOW_OVERLAP seconds,
+    and skips what it has already given.
+
+    It ends at `until`, a time.monotonic() deadline, or never. A read that
+    fails for want of an answer, or that the service turns away for now, is
+    made again, less often while it keeps failing: `note(error)` is told when
+    reads start to fail and `note(None)` when they work again. Any other
+    refusal is an ImessageError, and it ends this."""
+    query = {"direction": direction} if direction else {}
+    seen = {}                       # id -> when it was made, for each message a read can still return
+    floor, newest = since, None     # nothing made at or before `floor` is given; the newest made so far
+    started = since is not None     # with no `since`, the first read marks what is there already
+    failing, wait_more = 0, 0
+    while True:
+        fresh = []
+        try:
+            if not started:
+                # Newest first, as far back as the next read reaches. A read
+                # that fails here counts for nothing: the next one starts over.
+                there, top = {}, None
+                for row in _pages(device_id, query):
+                    at = _created(row)
+                    if at is not None:
+                        top = at if top is None else top
+                        if at <= top - FOLLOW_OVERLAP:
+                            break
+                    there[row.get("id")] = at
+                seen.update(there)
+                newest, started = top, True
+            else:
+                low = max((bound for bound in (floor, None if newest is None else newest - FOLLOW_OVERLAP)
+                           if bound is not None), default=None)
+                rows = list(_pages(device_id, {**query, **({} if low is None else {"since": low})}))
+                for row in reversed(rows):              # oldest first
+                    key, at = row.get("id"), _created(row)
+                    if key in seen or (floor is not None and at is not None and at <= floor):
+                        continue
+                    seen[key] = at
+                    fresh.append(row)
+                    newest = at if at is not None and (newest is None or at > newest) else newest
+                if newest is not None:                  # what the next read cannot return
+                    low = max(newest - FOLLOW_OVERLAP, floor if floor is not None else -math.inf)
+                    for key in [key for key, at in seen.items() if at is not None and at <= low]:
+                        del seen[key]
+        except (OSError, ImessageError) as error:
+            if not _passing(error):
+                raise
+            failing += 1
+            wait_more = getattr(error, "retry_after", None) or 0
+            if failing == 1 and note:
+                note(error)
+        else:
+            if failing and note:
+                note(None)
+            failing, wait_more = 0, 0
+        yield from fresh
+        pause = max(wait_more, min(FOLLOW_PAUSE_MOST, every * 2 ** max(0, failing - 1)) if failing else every)
+        if until is not None:
+            left = until - time.monotonic()
+            if left <= 0:
+                return
+            pause = min(pause, left)
+        time.sleep(pause)
+
+
+def _receiving(device_id):
+    """The phone's iMessage status, when a message can arrive on it. Otherwise
+    an ImessageError that says why none can, and what to do."""
+    found = _settings(_ask("GET", "", device=device_id))
+    state = found["state"]
+    if state not in NOTHING_ARRIVES:
+        return found
+    asked = found.get("request") if isinstance(found.get("request"), dict) else None
+    if state == "not_enabled" and asked:
+        why = (f"iMessage was requested for this phone {cloud._ago(asked.get('requested_at'))} and is not "
+               "switched on yet")
+        then = f" `phone-harness cloud imessage status {device_id}` says when it is."
+    elif state == "not_enabled":
+        why = "iMessage is not switched on for this phone"
+        then = f" `phone-harness cloud imessage request {device_id}` asks Phone Harness to switch it on, free."
+    elif state == "needs_setup":
+        why = "iMessage is switched on for this phone, and the phone is not set up yet"
+        then = f" Run `phone-harness cloud imessage setup {device_id}` once."
+    else:
+        why, then = "iMessage is not available on this service right now", ""
+    raise ImessageError(f"{why}, so no message can arrive on it.{then}", code=f"imessage_{state}")
+
+
+def follow(device_id, show, direction="inbound", since=None, every=FOLLOW_EVERY, began=None, note=None):
+    """`phone-harness cloud imessage list --follow`: `show(message)` for each
+    message that arrives, once, oldest first (see watch), until Ctrl-C, or
+    until whatever reads the output goes away. It first makes sure that a
+    message can arrive (ImessageError when none can), then calls `began()`.
+    -> how many were shown."""
+    with _noted("follow", via="command", direction=direction or "both", since=since, every=every) as facts:
+        facts["messages"] = 0
+        since = _since_checked(since)
+        try:
+            _receiving(device_id)
+            if began:
+                began()
+            for message in watch(device_id, direction, since, every, note=note):
+                show(message)
+                facts["messages"] += 1
+        except (KeyboardInterrupt, BrokenPipeError):
+            facts["ended"] = "stopped"
+    return facts["messages"]
+
+
 # --- the helpers: the iPhone a script is driving -------------------------------
 
 def _session(what):
@@ -490,10 +763,11 @@ def _device(sess):
     return _devices[sid]
 
 
-def send_imessage(to, text, backend, wait=DEFAULT_WAIT):
+def send_imessage(to, text, backend, wait=None):
     """The `send_imessage` helper: one iMessage from the iPhone this script is
     driving, sent as the op `imessage.send` to the session's control URL.
-    Prints what became of it in one line, and returns the message.
+    Prints what became of it in one line, and returns the message. `wait`
+    goes with it, as `wait_seconds`, only when it is given.
 
     An op has no Idempotency-Key, so an answer that is lost is never asked for
     again: that send is `unconfirmed`, and the phone's history says whether it
@@ -510,7 +784,7 @@ def send_imessage(to, text, backend, wait=DEFAULT_WAIT):
 
         def post():
             try:
-                return backend.send("imessage.send", to=to, text=text, wait_seconds=wait)
+                return backend.send("imessage.send", **_sending(to, text, wait))
             except Unsupported:
                 raise
             except (OSError, ValueError) as e:
@@ -527,7 +801,7 @@ def send_imessage(to, text, backend, wait=DEFAULT_WAIT):
                      characters=_characters(text, message))
         if isinstance(message.get("device_id"), str) and message["device_id"]:
             _devices[sess["sid"]] = message["device_id"]
-        print(f"iMessage {outcome(message)}")
+        print(f"iMessage {outcome(message, waited=bool(wait))}")
     return message
 
 
@@ -540,3 +814,76 @@ def list_imessages(limit=20, direction=None, since=None):
         found = _read(_device(sess), limit, query)
         facts["messages"] = len(found)
     return found
+
+
+def _matching(contains, pattern):
+    """A test of a message: its text holds `contains`, in any case, and the
+    regular expression `pattern` finds something in it. Either may be None,
+    and with neither every message matches."""
+    if contains is not None and (not isinstance(contains, str) or not contains):
+        raise ImessageError("contains must be some text", code="invalid")
+    if isinstance(pattern, str):
+        try:
+            pattern = re.compile(pattern)
+        except re.error as e:
+            raise ImessageError(f"pattern is not a regular expression Python can read ({e})",
+                                code="invalid") from None
+    elif pattern is not None and not isinstance(pattern, re.Pattern):
+        raise ImessageError("pattern must be a regular expression, as text or compiled", code="invalid")
+    folded = contains.casefold() if contains else None
+
+    def matches(message):
+        text = message.get("text")
+        if not isinstance(text, str):           # erased: nothing to match
+            return folded is None and pattern is None
+        return ((folded is None or folded in text.casefold())
+                and (pattern is None or pattern.search(text) is not None))
+    return matches
+
+
+def _named(phone):
+    """The catalog id of the iPhone a script names: its id or its label, or
+    "ios" when the account has one iPhone."""
+    if not isinstance(phone, str) or not phone.strip():
+        raise ImessageError('phone must be an iPhone\'s catalog id or label, or "ios"', code="invalid")
+    try:
+        return cloud._iphone(phone)["id"]
+    except cloud._Refused as refused:
+        raise ImessageError(str(refused), code=refused.word) from None
+    except cloud.CloudError as e:
+        raise ImessageError(cloud._explain(e), code=e.code, status=e.status) from None
+
+
+def wait_for_imessage(phone=None, contains=None, pattern=None, since=None, timeout=WAIT_FOR):
+    """The `wait_for_imessage` helper: the first inbound message that arrives
+    on an iPhone and matches (see _matching), for a one-time code or a reply.
+    `phone` is the iPhone's catalog id or label, or "ios"; None is the cloud
+    iPhone this script is driving. Only a message made after `since` (Unix
+    seconds) counts, or with None one that was not there when this started:
+    pass the time from before the code was asked for, so a code that arrives
+    before this call is not missed. The history is read every FOLLOW_EVERY
+    seconds.
+
+    ImessageTimeout, a TimeoutError, when none has arrived in `timeout`
+    seconds. An ImessageError at once when no message can arrive on the phone
+    (iMessage closed, not switched on, or the phone not set up)."""
+    with _noted("wait", via="helper") as facts:
+        matches = _matching(contains, pattern)
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 <= timeout < math.inf:
+            raise ImessageError("timeout must be a number of seconds, 0 or more", code="invalid")
+        since = _since_checked(since)
+        until = time.monotonic() + timeout
+        device = _device(_session("wait_for_imessage")) if phone is None else _named(phone)
+        _receiving(device)
+        failed, read = [None], 0
+        for message in watch(device, "inbound", since, FOLLOW_EVERY, until=until,
+                             note=lambda error: failed.__setitem__(0, error)):
+            read += 1
+            if matches(message):
+                facts.update(messages=read, id=message.get("id"))
+                return message
+        facts["messages"] = read
+        raise ImessageTimeout(
+            f"No inbound iMessage{' that matches' if contains or pattern else ''} arrived within {timeout:g}s"
+            + (f"; the last read failed ({failed[0]})" if failed[0] else "")
+            + f". `phone-harness cloud imessage list {device} --inbound` shows what did arrive.", code="timeout")

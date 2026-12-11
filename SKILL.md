@@ -49,8 +49,9 @@ no hardware and is always the fallback.
 - `open_url(url)` - Open an https link in the phone's browser, whole. Cloud phones only for now.
 - `wake()` - Wake a cloud iPhone that is asleep or on its lock screen. No passcode is typed. Cloud iPhones only.
 - `push_file(path)` - Send a file to the phone; it opens in the phone's browser under its own name. Cloud phones only for now.
-- `send_imessage(to, text, wait=8)` - Send one iMessage from a cloud iPhone to one phone number or email address: text only, no SMS. Returns the message; only a `status` of `'delivered'` was seen to arrive, and `'sent'` is not a failure: never send it again to make sure. Cloud iPhones only.
+- `send_imessage(to, text, wait=None)` - Send one iMessage from a cloud iPhone to one phone number or email address: text only, no SMS. Returns the message once the phone hands it to Messages, `'sent'`: not a failure, so never send it again to make sure. Its delivery shows after, in `list_imessages()` (`'delivered'`); `wait` (1 to 30 seconds) waits that long for it instead. Cloud iPhones only.
 - `list_imessages(limit=20, direction=None, since=None)` - A cloud iPhone's iMessages, newest first: what it sent and what has arrived. A reply shows up a few seconds after it reaches the phone. Cloud iPhones only.
+- `wait_for_imessage(phone=None, *, contains=None, pattern=None, since=None, timeout=120)` - Wait for the first inbound iMessage that matches, such as a one-time code, and return it; `TimeoutError` when none arrives in time. Take `since=time.time()` before the code is asked for. Cloud iPhones only.
 - `swipe(direction, distance=0.4, at=None)` - Flick. `direction` is finger motion: `"up"`, `"down"`, `"left"`, or `"right"`.
 - `scroll(direction="down", amount=0.3, at=None)` - Scroll. `direction` is the content to reveal: `"down"`, `"up"`, `"left"`, or `"right"`.
 - `scroll_screen(direction="down", amount=0.6, settle=2.5, moved_thresh=None, at=None)` - One scroll, then the text on screen before and after.
@@ -362,7 +363,7 @@ documents or decodes.
 | `focus.probe` | | an opaque snapshot. Local: `(True,)`. |
 | `focus.diff` | `before, after` | `{raised, stole_focus}`. Local: both false. |
 | `url.open` | `url` | app id. Opens an https link in the phone's browser, whole. Timeout 60s. |
-| `imessage.send` | `to, text, wait_seconds` | the message `{id, status, reason, characters, ...}`. One iMessage, text only, to one recipient; see **iMessage on a cloud iPhone**. Timeout `wait_seconds + 45` seconds. |
+| `imessage.send` | `to, text, wait_seconds` | the message `{id, status, reason, characters, ...}`. One iMessage, text only, to one recipient; see **iMessage on a cloud iPhone**. `wait_seconds` is sent only when given: left out, the answer comes when the phone hands the message to Messages; 1 to 30 waits that long for the delivery, and 0 answers at once. Timeout `wait_seconds + 45` seconds, 75 with none. |
 | `tree` | | `[node]` where the device has one |
 | `raw` | backend-specific | host result |
 
@@ -394,21 +395,27 @@ A cloud iPhone can send an iMessage, and keeps a history of what it sent and
 what arrived, with nobody driving the Messages app. It is **iMessage only**:
 there is no SMS, so a recipient who is not on iMessage gets nothing. Text
 only, 1 to 4,000 characters: no pictures, no group chats. Each send goes to
-one recipient, a phone number (`+14155550123`) or an email address.
+one recipient, a phone number (`+14155550123`) or an email address. iMessage
+is off until it is asked for: Phone Harness switches it on for each phone on
+request, free.
 
 ```bash
-phone-harness cloud imessage status DEVICE     # ready, or what is missing; the caps and the use
-phone-harness cloud imessage setup DEVICE      # once, before the first send
-phone-harness cloud imessage send DEVICE +14155550123 "On my way" --wait 8
+phone-harness cloud imessage request DEVICE    # ask for iMessage on this phone, free
+phone-harness cloud imessage status DEVICE     # ready, requested, or what is missing; the sender, caps and use
+phone-harness cloud imessage setup DEVICE      # once it is on, before the first send
+phone-harness cloud imessage send DEVICE +14155550123 "On my way"
 phone-harness cloud imessage list DEVICE --inbound --limit 10    # replies, newest first
+phone-harness cloud imessage list DEVICE --follow                # each new inbound message as it arrives
 phone-harness cloud imessage webhook DEVICE --url https://example.com/hooks/imessage
+phone-harness cloud imessage webhook test DEVICE                 # one signed test event, now
 ```
 
 `DEVICE` is the iPhone's catalog id or label (`cloud ls`), or `ios` when the
-account has one iPhone. Each takes `--json`, which prints what the API
-answered: the message, the messages, or the phone's iMessage status. A text
-that starts with a dash goes after a bare `--`. In a script, the helpers are
-for the iPhone the script is driving:
+account has one iPhone; every command but `send` may then leave it out. Each
+takes `--json`, which prints what the API answered: the message, the
+messages, or the phone's iMessage status. A text that starts with a dash goes
+after a bare `--`. In a script, the helpers are for the iPhone the script is
+driving:
 
 ```python
 m = send_imessage("+14155550123", "On my way")     # prints one line; returns the message
@@ -417,16 +424,24 @@ if m["status"] in ("failed", "unknown"):           # "sent" is not a failure: ne
 for m in list_imessages(direction="inbound"):      # replies, newest first
     if not m["own"]:
         print(m["from"], m["text"])
+import time
+asked = time.time()                                # before the site is asked for its code
+# ... have the site text its one-time code to this phone ...
+m = wait_for_imessage(pattern=r"\b\d{6}\b", since=asked)    # the first that matches; TimeoutError after 120 s
 ```
 
 - **Consent.** A message goes to a real person from a real phone number and
   cannot be taken back. Send what the user asked for, to the recipient they
   named, and ask before any send they did not ask for.
-- **What the phone needs first.** Phone Harness switches iMessage on for a
-  phone and puts four things on it: the shortcuts PH Send, PH Setup and PH
-  Receive, and the Messages automation PH Hook. Nothing here does either.
-  Nobody builds them, and a script leaves them as they are. Until the
-  switch is on, a send or a setup answers `imessage_not_enabled`, while
+- **What the phone needs first.** iMessage is switched on for each phone on
+  request, free: `phone-harness cloud imessage request DEVICE` asks for it
+  (`--note` says what it is for), and asking again while a request is
+  pending is the same request; `status` shows it pending, and since when.
+  Then Phone Harness switches iMessage on for the phone and puts four things
+  on it: the shortcuts PH Send, PH Setup and PH Receive, and the Messages
+  automation PH Hook. Nothing here does either. Nobody builds them, and a
+  script leaves them as they are. Until the switch is on, a send, a setup, a
+  webhook address and a test event answer `imessage_not_enabled`, while
   `status` answers `not_enabled` and the history reads as empty; neither of
   those is an error. Then run `phone-harness cloud imessage setup DEVICE`
   once. It pairs the phone with the service, takes about five seconds (up to
@@ -440,30 +455,39 @@ for m in list_imessages(direction="inbound"):      # replies, newest first
   answer on the phone: `phone-harness cloud open`. Shortcuts that are missing
   are for Phone Harness to put there: tell the user, and never try to build
   them.
+- **Who it comes from.** Recipients see a message come from the phone's
+  number when the phone has an eSIM, and otherwise from the email address of
+  the phone's Apple Account. `status` says which, as `sender`, or that it
+  cannot tell while the phone's line cannot be read.
 - **A send needs a running session on that iPhone.** `cloud imessage send`
   and `setup` start one when none is running, wait until it is ready, and
   leave it running; they say so, with the `cloud stop` that ends it.
   `send_imessage` uses the session the script is on, and sends only when that
   phone lists the op: check `supports('imessage.send')`.
 - **Report the status as it is.** A send answers with a message,
-  `{id, status, reason, characters, to, text, ...}`. Only `delivered` was
-  seen to arrive, and `sent` is not a failure:
+  `{id, status, reason, characters, to, text, ...}`, when the phone hands it
+  to Messages: `sent`, a few seconds in. Its delivery is reported after: the
+  same message, by its `id`, turns `delivered` in `list_imessages()` and
+  `cloud imessage list DEVICE --outbound` once that is seen. To wait for it
+  instead, `cloud imessage send --wait-for-delivery` answers once the message
+  is delivered, or after 30 seconds (`wait=` seconds in a script). Only
+  `delivered` was seen to arrive, and `sent` is not a failure:
 
   | `status` | Means |
   | --- | --- |
-  | `delivered` | Messages showed Delivered, or a read receipt, under it within the wait. |
-  | `sent` | The phone handed it to Messages, and its delivery was not seen within the wait. Not a failure: it may well have been delivered. It is not updated later. |
+  | `delivered` | Messages showed Delivered, or a read receipt, under it. |
+  | `sent` | The phone handed it to Messages, and no delivery has been seen. Not a failure: it may well have been delivered, and the history shows it `delivered` once that is seen. |
   | `failed` | It did not go. `reason` says why. |
   | `unknown` | The phone took the message and nothing more could be confirmed. It may have gone: never send it again blindly. |
-  | `queued`, `sending` | Still going: the phone has been asked, or has picked the message up. It is the answer to a short wait, and to a request repeated while the first is still in flight. Not a failure: the history says how it ended. |
+  | `queued`, `sending` | Still going: the phone has been asked, or has picked the message up. It is the answer to `wait=0`, and to a request repeated while the first is still in flight. Not a failure: the history says how it ended. |
 
   Never send a `sent` message again to make sure: that is a second message
   to a real person. `delivered` is said only of what was seen, so two kinds
   of message stay `sent` although they may well have arrived. One is a text
   this phone has sent before, to anybody, unless its delivery was seen
-  happening during the wait. The other is the first send on a phone, until
-  iOS's one question about opening the conversation is answered on it. Tell
-  the user it was sent: not "delivered", and not "failed".
+  happening. The other is the first send on a phone, until iOS's one
+  question about opening the conversation is answered on it. Tell the user
+  it was sent: not "delivered", and not "failed".
 
   The command exits 0 for `delivered`, `sent`, `queued` and `sending`, and 1
   for `failed`, `unknown` and every refusal. After `unknown`, or an error that
@@ -484,13 +508,11 @@ for m in list_imessages(direction="inbound"):      # replies, newest first
   the phone; nothing was sent: send it again). A reason that is not listed
   is a failure too. Five failed sends in a row, of any reason, pause the
   phone, and sends then answer `imessage_paused`: stop and tell the user.
-- **A send takes the phone's screen.** A waited send takes the phone's screen
-  for a few seconds and leaves it on the Home Screen, so do not drive that
-  phone until the send returns, and read the screen again afterwards. `--wait`
-  (`wait=` in a script) is how long to watch for the outcome: 0 to 30 seconds,
-  default 8, fractions allowed. `--wait 0` returns as soon as the phone has
-  been asked and leaves the conversation on screen. One message is sent at a
-  time.
+- **A send takes the phone's screen.** A send takes the phone's screen for a
+  few seconds, so do not drive that phone until the send returns, and read
+  the screen again afterwards. In a script, `wait=` is how many seconds to
+  wait for the delivery, 1 to 30, fractions allowed; `wait=0` answers as soon
+  as the phone has been asked. One message is sent at a time.
 - **Reading replies.** A reply is an inbound message:
   `list_imessages(direction="inbound")`, or `cloud imessage list DEVICE
   --inbound`. Each has `from` (a number, an email address, or a contact's name
@@ -502,21 +524,38 @@ for m in list_imessages(direction="inbound"):      # replies, newest first
   an emoji or a picture by itself never shows up, and neither does
   text of any length in a language written without spaces, such as
   Chinese, Japanese or Thai, unless it holds one of those. So
-  one missing reply does not mean nobody answered. A reply is recorded
-  about 3 seconds after it reaches the phone: when polling for one, allow a
-  few seconds and read again. `since=` takes Unix seconds and returns only
-  messages made after it, so keep the newest `created_at` seen and pass it
-  next time. The history holds what was sent through Phone Harness and what
-  arrived after setup, and nothing typed by hand on the phone. It is kept 30
-  days unless the account set fewer; after that a message is erased (`text` is
-  None). An empty history is also what a phone answers when iMessage is not
-  switched on for it: `cloud imessage status DEVICE` says which. While an
-  arriving message is reported, iOS shows a banner at the top of the phone's
-  screen for a few seconds, and a script reading the screen then sees it. With
-  several iPhones on the account, `list_imessages` must know which one the
-  session is on: it does when this machine started the session with `cloud
-  start`, or once the script has sent a message. Otherwise read it by name
-  with `cloud imessage list DEVICE --json`.
+  one missing reply does not mean nobody answered. A one-time code holds
+  digits, so it arrives. A reply is recorded about 3 seconds after it reaches
+  the phone: when polling for one, allow a few seconds and read again.
+  `since=` takes Unix seconds and returns only messages made after it, so
+  keep the newest `created_at` seen and pass it next time. Receiving needs no
+  session on the phone. The history holds what was sent through Phone Harness
+  and what arrived after setup, and nothing typed by hand on the phone. It is
+  kept 30 days unless the account set fewer; after that a message is erased
+  (`text` is None). An empty history is also what a phone answers when
+  iMessage is not switched on for it: `cloud imessage status DEVICE` says
+  which. While an arriving message is reported, iOS shows a banner at the top
+  of the phone's screen for a few seconds, and a script reading the screen
+  then sees it. With several iPhones on the account, `list_imessages` must
+  know which one the session is on: it does when this machine started the
+  session with `cloud start`, or once the script has sent a message. Otherwise
+  read it by name with `cloud imessage list DEVICE --json`.
+- **Waiting for a message.** `wait_for_imessage(contains=..., pattern=...,
+  since=..., timeout=120)` returns the first inbound message that matches,
+  such as a one-time code or a reply, and raises `TimeoutError` when none has
+  arrived in time. `contains` is text it holds, in any case; `pattern` is a
+  regular expression. Take `since = time.time()` before the code is asked
+  for and pass it: without it, only a message that was not in the history
+  when the call started counts, so a code that came first is missed. It
+  raises at once when nothing can arrive on the phone (iMessage not switched
+  on, or the phone not set up). `phone=` reads another iPhone by its catalog
+  id or label. From a shell, `phone-harness cloud imessage list DEVICE
+  --follow` polls the history and prints each new inbound message once,
+  oldest first, as it arrives, until Ctrl-C. With `--json`, stdout is JSON
+  Lines and nothing else, for a script to read line by line: one message a
+  line, whole as the API gave it, written out as it arrives, while notes and
+  errors go to stderr. `--direction both` adds what the phone sends, and
+  `--interval` is the seconds between reads (3, and at least 1).
 - **Caps, for each phone.** 1,000 sends a day, 30 a minute to one recipient,
   25 new contacts a day and 10 an hour. A new contact is an address the phone
   has no message with. Over a cap the send answers `rate_limited`, with the
@@ -528,9 +567,13 @@ for m in list_imessages(direction="inbound"):      # replies, newest first
   `e.retry_after` the seconds it said to wait. `imessage_busy`, the service
   being busy, is waited out and tried once more for you.
 - **Webhook.** `cloud imessage webhook DEVICE --url https://...` has every
-  inbound message POSTed to that address. `--clear` stops it, and `--rotate`
-  makes a new signing secret. The secret is printed once, when it is made:
-  hand it to the user, and do not keep it in notes or output.
+  inbound message POSTed to that address, once iMessage is switched on for
+  the phone. `--clear` stops it, and `--rotate` makes a new signing secret.
+  The secret is printed once, when it is made: hand it to the user, and do
+  not keep it in notes or output. `cloud imessage webhook test DEVICE` sends
+  the address one signed test event now (type `webhook.test`, with a made-up
+  message) and prints whether it was delivered, the HTTP status it answered
+  and how long it took; it exits 1 when it was not delivered, and says why.
 - **Telemetry is as for any run.** A script that sends or reads iMessages is
   recorded like any script, the recipients and the text included. A signing
   secret is not.
