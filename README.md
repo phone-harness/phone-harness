@@ -75,6 +75,21 @@ The agent installs the CLI, asks which phone to use, and walks you through the s
 
 **OpenClaw:** `openclaw plugins install clawhub:phone-harness`. See [integrations/openclaw](integrations/openclaw/README.md).
 
+### Agent skills marketplace
+
+Primary entry: [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json). Add this repo as a marketplace, then install `phone-harness@phone-harness`. Claude Code and Codex can use the same catalog via their plugin commands if you prefer those clients.
+
+```sh
+# Agents that read .agents/plugins/marketplace.json
+# add this repo, then install phone-harness@phone-harness
+
+codex plugin marketplace add phone-harness/phone-harness
+codex plugin add phone-harness@phone-harness
+
+claude plugin marketplace add phone-harness/phone-harness
+claude plugin install phone-harness@phone-harness
+```
+
 ## Usage
 
 ```bash
