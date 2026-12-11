@@ -80,6 +80,15 @@ nothing in common — so the shared layer is this vocabulary instead.
         annoyance, covering the screen is not, and a backend that reaches the
         device directly does neither.
 
+    imessage.send       to, text, wait_seconds -> message {id, status, reason, characters, ...}
+
+        One iMessage to one recipient, text only, sent by the phone's service
+        and not by taps on its screen. `status` says what became of it: only
+        'delivered' was seen to arrive, and 'sent' is not a failure
+        (imessage.py has the rest). Unsupported where there is no such
+        service: a phone on the desk sends its owner's messages from the
+        screen, like a person.
+
     tree                                -> [node]   where the device has one
     raw                 ...             backend-specific escape hatch
 
@@ -110,6 +119,7 @@ OP_NAMES = (
     "session.state", "session.require", "session.refocus", "session.detail",
     "focus.probe", "focus.diff",
     "url.open",
+    "imessage.send",
     "tree", "raw",
 )
 
