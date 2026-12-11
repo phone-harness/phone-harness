@@ -535,6 +535,10 @@ events into it for hands. All coordinates are global macOS screen points.
   the length of the gesture and hands focus straight back. Expect a brief
   flicker on scrolls and nothing on anything else. `PHONE_HARNESS_BACKGROUND=0`
   forces the classic path, which focuses before every action.
+- **A phone in another language needs `ocr.languages`.** Vision reads English
+  by default, so Japanese labels come back as garbage (`'ПP9 23'`) and
+  `tap_text` matches nothing. Set `PHONE_HARNESS_OCR_LANGUAGES=ja-JP,en-US`
+  (or `phone-harness config set ocr.languages ja-JP,en-US`) and read again.
 - **Icons without labels:** `screenshot()`, view the image, and use
   `tap_image_point(x, y, image_size=...)` with coordinates measured in the
   screenshot. Do **not** pass screenshot pixel coordinates to `tap()`: it
