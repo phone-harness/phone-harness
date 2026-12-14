@@ -753,8 +753,11 @@ events into it for hands. All coordinates are global macOS screen points.
 - **`type_text` pastes; it does not type.** The keystroke path runs through
   iOS autocorrect, which rewrites words as they land ("Thu" becomes "thru").
   Pass `keystrokes=True` for fields that need real key events. The typed text
-  stays on the Mac clipboard afterwards. If a tap will not take focus,
-  `press("tab")` moves between fields.
+  stays on the Mac clipboard afterwards. On iOS 16+ the first paste into an
+  app can raise the system's **Allow Paste** alert; `type_text` waits for it
+  and taps Allow, so the text lands before the call returns. Set
+  `ios.allow_paste` to `false` to answer that alert yourself. If a tap will
+  not take focus, `press("tab")` moves between fields.
 - **What the harness cannot clear is physical.** Connect only works while
   the iPhone is locked; "iPhone in Use" and "Timed Out ... due to iPhone use"
   mean it was not. `ensure_device()` presses Connect once and then raises

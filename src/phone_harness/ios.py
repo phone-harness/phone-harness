@@ -109,6 +109,33 @@ class IPhone(Backend):
 
     def _input_text(self, s, delay=0.03, keystrokes=False):
         self.mirror.type_text(s, delay=delay, keystrokes=keystrokes)
+        if s and not keystrokes:
+            self._allow_paste_alert()
+
+    def _allow_paste_alert(self, settle=0.6):
+        """Tap Allow if the iOS paste-permission alert is holding the paste.
+
+        iOS 16+ asks before an app receives clipboard text from another
+        device. The alert is drawn on the phone, so only the mirror capture
+        can see it, and an unanswered alert leaves the field empty while
+        type_text returns as if the paste landed (#231). One capture after the
+        alert has animated in is enough; set ios.allow_paste=false to answer
+        the alert yourself.
+        """
+        from . import config
+        if not config.get("ios.allow_paste"):
+            return False
+        _sleep(settle)
+        try:
+            objects = self._screen_text()
+        except Exception:
+            return False
+        target = _paste_alert_target(objects)
+        if target is None:
+            return False
+        self.mirror.tap(target["x"], target["y"])
+        _sleep(0.3)
+        return True
 
     # --- navigation -----------------------------------------------------
 
@@ -525,6 +552,33 @@ def _has_word(text, word):
     for ch in ".,:;!?\"'":
         padded = padded.replace(ch, " ")
     return f" {word} " in f" {padded} "
+
+
+# The iOS paste-permission alert (#231): "[App] would like to paste from
+# [Mac]" with an Allow and a Don't Allow button. Only the Allow side is
+# tapped, and only when both sides are on screen, so a lone app control that
+# happens to read "Allow Paste" is left alone.
+_PASTE_ALLOW = ("allow paste", "允许粘贴", "允許貼上")
+_PASTE_DENY = ("don't allow", "dont allow", "不允许粘贴", "不允許貼上")
+
+
+def _plain_label(text):
+    return " ".join(str(text or "").split()).strip(".,:;!?\"'“”「」").casefold()
+
+
+def _paste_alert_target(objects):
+    """The Allow Paste button's OCR box when the paste alert is up, else None."""
+    by_label = {}
+    for obj in objects:
+        label = _plain_label(obj.get("text"))
+        if label and label not in by_label:
+            by_label[label] = obj
+    if not any(label in by_label for label in _PASTE_DENY):
+        return None
+    for label in _PASTE_ALLOW:
+        if label in by_label:
+            return by_label[label]
+    return None
 
 
 # Buttons an interstitial offers that mean "try to connect"; pressed once

@@ -33,4 +33,8 @@ open "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapt
 one that is missing. If it passes but taps or capture do nothing, look for a
 macOS permission prompt on the Mac.
 
+iOS can also ask **Allow Paste** (localized) before an app receives a paste
+from the Mac. `type_text` taps Allow itself; set `ios.allow_paste` to `false`
+to answer that alert yourself.
+
 Not on a Mac, or no iPhone nearby? Use a [cloud phone](cloud.md).

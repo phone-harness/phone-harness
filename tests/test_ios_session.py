@@ -426,10 +426,12 @@ class SessionRequire(unittest.TestCase):
         p.send("nav.home")
         p.send("apps.launch", name="Settings")
         p.send("screen.capture")
+        # input.text pastes, then captures once to answer the system's paste
+        # alert if it is up (#231); the OCR finds none in this fake frame.
         self.assertEqual(
             p.mirror.actions,
             ["scroll", "tap", "long_press", "drag", "press", "type",
-             "press", "press", "type", "press", "capture"])
+             "capture", "press", "press", "type", "press", "capture"])
         self.assertEqual(p.mirror.pressed, [])
 
     def test_observer_notification_of_iphone_in_use_raises_before_the_action(self):
