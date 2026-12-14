@@ -147,8 +147,13 @@ def _doctor_android():
            bool(shutil.which("scrcpy")), _SCRCPY_INSTALL + " — not required", fatal=False)
 
     from . import android
+    from .cloud import CloudPhoneError
     phone = android.Android()
-    state = phone.send("session.state")
+    try:
+        state = phone.send("session.state")
+    except (android.PrimaryUnreachable, CloudPhoneError, RuntimeError) as e:
+        _check("a phone is reachable and ready", False, str(e))
+        return
     hints = {
         "no-device": "plug in with USB debugging on and tap Allow, or "
                      "Wireless debugging + `phone-harness android pair CODE`",

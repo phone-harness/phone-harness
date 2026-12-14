@@ -595,19 +595,43 @@ class Android(Backend):
 
     def _session_state(self):
         """'ready' | 'locked' | 'unauthorized' | 'offline' | 'no-device' | 'no-adb'."""
+        from . import cloud
         from .cloud import CloudPhoneError
         try:
-            if self._resolve() is not None:
-                try:
-                    self._gate()
-                except RuntimeError as e:
-                    if "locked" in str(e):
-                        return "locked"
-                    raise
-                return "ready"
-            states = [st for _, st, _ in _attached()]
+            serial = self._resolve()
         except (PrimaryUnreachable, CloudPhoneError):
             raise
+        except FileNotFoundError:
+            return "no-adb"
+        except RuntimeError:
+            if cloud.attached("adb"):
+                raise
+            return "no-adb"
+        if serial is not None:
+            try:
+                self._gate()
+            except FileNotFoundError:
+                return "no-adb"
+            except RuntimeError as e:
+                if "stayed locked" not in str(e) and "locked" in str(e):
+                    return "locked"
+                rented = cloud.attached("adb")
+                if rented and serial == cloud.serial_of(rented):
+                    raise
+                try:
+                    matched = [st for dev, st, _ in _attached() if dev == serial]
+                except (RuntimeError, FileNotFoundError):
+                    return "no-adb"
+                if "unauthorized" in matched:
+                    return "unauthorized"
+                if any(st != "device" for st in matched):
+                    return "offline"
+                if not matched:
+                    return "no-device"
+                raise
+            return "ready"
+        try:
+            states = [st for _, st, _ in _attached()]
         except (RuntimeError, FileNotFoundError):
             return "no-adb"
         if "unauthorized" in states:
