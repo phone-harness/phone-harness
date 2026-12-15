@@ -113,6 +113,13 @@ class Tree(unittest.TestCase):
                          [("Apps", "tree", 200, 930)])
         self.assertEqual(phone.shots, 0)
 
+    def test_screen_text_respects_min_confidence(self):
+        phone = Recorded(dumps=[TREE])
+        self.assertEqual(len(phone._screen_text(min_confidence=0.5)), 1)
+        phone.dump_calls = 0
+        phone.dumps = [TREE]
+        self.assertEqual(phone._screen_text(min_confidence=1.1), [])
+
     def test_a_transient_failure_is_retried_briefly(self):
         phone = Recorded(dumps=[b"garbage", TREE])
         with unittest.mock.patch.object(android_mod.time, "sleep"):
