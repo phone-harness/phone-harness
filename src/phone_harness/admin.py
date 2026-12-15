@@ -114,9 +114,18 @@ def _doctor_ios():
                "capture failed or is blank — Screen Recording permission "
                "needs a terminal restart to take effect")
         if good:
+            # A Vision error is a finding, like the checks above, not a reason
+            # to stop with a traceback: #247 was doctor dying on exactly this
+            # step, before it could say anything about the session.
             from . import ocr
-            n = len(ocr.recognize(path, win))
-            _check(f"Vision OCR works ({n} text boxes)", True)
+            try:
+                n = len(ocr.recognize(path, win))
+            except Exception as e:
+                _check("Vision OCR works", False,
+                       f"{type(e).__name__}: {e}"[:160] + " — report it with "
+                       "your macOS and pyobjc versions")
+            else:
+                _check(f"Vision OCR works ({n} text boxes)", True)
     finally:
         if os.path.exists(path):
             os.unlink(path)
