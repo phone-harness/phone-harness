@@ -13,9 +13,10 @@ from phone_harness.android import Android, TreeUnavailable  # noqa: E402
 class Recorded(Android):
     """An Android whose adb shell is a list."""
 
-    def __init__(self, installed=(), fail_motionevent=False, dumps=()):
+    def __init__(self, installed=(), fail_motionevent=False, dumps=(), no_launcher=()):
         super().__init__()
         self.sent, self.installed, self.fail_motionevent = [], list(installed), fail_motionevent
+        self.no_launcher = set(no_launcher)
         self.dumps, self.dump_calls, self.shots = list(dumps), 0, 0
         self._bounds = {"x": 0, "y": 0, "w": 720, "h": 1280, "id": "fake"}
         self._resolved = True
@@ -50,7 +51,10 @@ class Recorded(Android):
         if cmd.startswith("pm list packages"):
             return "\n".join(f"package:{p}" for p in self.installed)
         if cmd.startswith("cmd package resolve-activity"):
-            return f"priority=0\n{cmd.split()[-1]}/.Main"
+            pkg = cmd.split()[-1]
+            if pkg in self.no_launcher:
+                return "No activity found"
+            return f"priority=0\n{pkg}/.Main"
         return ""
 
 
@@ -125,8 +129,8 @@ class Launch(unittest.TestCase):
     INSTALLED = ["com.android.chrome", "com.android.chrome.helper", "com.facebook.orca",
                  "com.facebook.katana", "com.zhiliaoapp.musically", "com.whatsapp"]
 
-    def launched(self, name):
-        phone = Recorded(self.INSTALLED)
+    def launched(self, name, installed=None, no_launcher=()):
+        phone = Recorded(installed or self.INSTALLED, no_launcher=no_launcher)
         return phone._apps_launch(name), phone.sent[-1]
 
     def test_names_people_say(self):
@@ -135,9 +139,51 @@ class Launch(unittest.TestCase):
                           ("chrome", "com.android.chrome"), ("WhatsApp", "com.whatsapp"),
                           ("com.whatsapp", "com.whatsapp")]:
             with self.subTest(name=name):
-                got, last = self.launched(name)
+                got, last = self.launched(name, no_launcher={"com.android.chrome.helper"})
                 self.assertEqual(got, pkg)
                 self.assertEqual(last, f"am start -W -n {pkg}/.Main")
+
+    def test_an_ambiguous_fragment_uses_the_launcher_label(self):
+        phone = Recorded(["com.instagram.android", "com.instagram.layout"])
+        with unittest.mock.patch.object(phone, "_launch_by_label",
+                                        return_value="com.instagram.android") as by_label:
+            self.assertEqual(phone._apps_launch("Instagram"), "com.instagram.android")
+        by_label.assert_called_once_with("Instagram")
+        self.assertFalse([c for c in phone.sent if c.startswith("am start")])
+
+    def test_only_one_launchable_fragment_does_not_tap_the_label(self):
+        phone = Recorded(["com.android.chrome", "com.android.chrome.helper"],
+                         no_launcher={"com.android.chrome.helper"})
+        with unittest.mock.patch.object(phone, "_launch_by_label") as by_label:
+            self.assertEqual(phone._apps_launch("chrome"), "com.android.chrome")
+        by_label.assert_not_called()
+        self.assertEqual(phone.sent[-1], "am start -W -n com.android.chrome/.Main")
+
+    def test_shortest_launchable_fragment_wins_when_no_label_matches(self):
+        phone = Recorded(["com.instagram.android", "com.instagram.layout"])
+        with unittest.mock.patch.object(phone, "_launch_by_label", return_value=None) as by_label:
+            self.assertEqual(phone._apps_launch("Instagram"), "com.instagram.layout")
+        by_label.assert_called_once_with("Instagram")
+        self.assertEqual(phone.sent[-1], "am start -W -n com.instagram.layout/.Main")
+
+    def test_a_fragment_skips_packages_without_a_launcher_activity(self):
+        # Packages matching "settings" on a Galaxy S24 (#203).
+        SAMSUNG = ["com.sec.usbsettings", "com.android.settings", "com.sec.modem.settings",
+                   "com.android.providers.settings", "com.android.settings.intelligence",
+                   "com.samsung.android.settingshelper", "com.samsung.android.settings",
+                   "com.samsung.android.settings.ia"]
+        phone = Recorded(SAMSUNG, no_launcher=set(SAMSUNG) - {"com.android.settings"})
+        self.assertEqual(phone._apps_launch("Settings"), "com.android.settings")
+        self.assertEqual(phone.sent[-1], "am start -W -n com.android.settings/.Main")
+
+    def test_no_launchable_fragment_falls_back_to_the_label(self):
+        installed = ["com.sec.usbsettings", "com.android.providers.settings"]
+        phone = Recorded(installed, no_launcher=installed)
+        with unittest.mock.patch.object(phone, "_launch_by_label",
+                                        return_value="com.vendor.settings") as by_label:
+            self.assertEqual(phone._apps_launch("Settings"), "com.vendor.settings")
+        by_label.assert_called_once_with("Settings")
+        self.assertFalse([c for c in phone.sent if c.startswith("am start")])
 
 
 class ResolvePrimary(unittest.TestCase):
