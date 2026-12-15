@@ -1,0 +1,23 @@
+{
+  "name": "phone-harness",
+  "version": "0.3.3",
+  "description": "Let an agent drive a real phone: iPhone via macOS iPhone Mirroring, Android over adb, or Phone Harness Cloud phones over adb/HTTPS.",
+  "author": {
+    "name": "phone-harness",
+    "url": "https://github.com/phone-harness"
+  },
+  "homepage": "https://phone-harness.com",
+  "repository": "https://github.com/phone-harness/phone-harness",
+  "license": "MIT",
+  "keywords": [
+    "phone",
+    "iphone",
+    "android",
+    "adb",
+    "automation",
+    "agent",
+    "iphone-mirroring",
+    "cloud-phone",
+    "mobile"
+  ]
+}
