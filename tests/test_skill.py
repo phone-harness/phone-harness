@@ -128,6 +128,30 @@ class SkillOutput(unittest.TestCase):
         self.assertIn("`wake()` wakes it and the step can run again", install)
         self.assertIn("set up with no passcode", install)
 
+    def test_the_keyboard_toggle_is_documented_as_blind(self):
+        """Nothing can read whether the keyboard is up, so an agent has to know each call flips it, and to look."""
+        text = _skill_text()
+        self.assertIn("- `toggle_keyboard()` - Show or hide a cloud iPhone's on-screen keyboard, as the dashboard's "
+                      "Keyboard button does. A blind toggle: each call flips it, so look with `screen()` after. "
+                      "Cloud iPhones only.", text)
+        section = " ".join(text.split("\n## Cloud iPhone\n", 1)[1].split("\n## ", 1)[0].split())
+        for rule in (
+                "**The on-screen keyboard.**",
+                "Some apps show controls only while the on-screen keyboard is up; TikTok is one.",
+                "It is a blind toggle",
+                "each call flips it, a second call puts it back, and a call that is retried flips it again",
+                "It returns `True` once the key is pressed, which says nothing about which way the keyboard went",
+                "before calling it again after an error, because the press may have landed",
+                "It does not focus a text field", "Check `supports('input.keyboard')` first",
+                "| `input.keyboard` | | `True` once the key is pressed."):
+            self.assertIn(rule, section)
+        api = " ".join((Path(__file__).resolve().parents[1] / "setup" / "api.md").read_text().split())
+        for rule in ('{"op":"input.keyboard","kw":{}}', "It is a blind toggle",
+                     "any argument is refused with a 400", 'answers `{"result": true}` once the key is pressed',
+                     "each request flips it, a second puts it back, and a retried one flips it again",
+                     "It does not focus a text field", 'a 400 and `"unsupported": true`'):
+            self.assertIn(rule, api)
+
     def test_screenshot_prints_the_path_it_returns(self):
         import contextlib
 

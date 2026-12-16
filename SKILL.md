@@ -48,6 +48,7 @@ no hardware and is always the fallback.
 - `open_app(name)` - Launch an app and return the app id that launched.
 - `open_url(url)` - Open an https link in the phone's browser, whole. Cloud phones only for now.
 - `wake()` - Wake a cloud iPhone that is asleep or on its lock screen. No passcode is typed. Cloud iPhones only.
+- `toggle_keyboard()` - Show or hide a cloud iPhone's on-screen keyboard, as the dashboard's Keyboard button does. A blind toggle: each call flips it, so look with `screen()` after. Cloud iPhones only.
 - `push_file(path)` - Send a file to the phone; it opens in the phone's browser under its own name. Cloud phones only for now.
 - `send_imessage(to, text, wait=None)` - Send one iMessage from a cloud iPhone to one phone number or email address: text only, no SMS. Returns the message once the phone hands it to Messages, `'sent'`: not a failure, so never send it again to make sure. Its delivery shows after, in `list_imessages()` (`'delivered'`); `wait` (1 to 30 seconds) waits that long for it instead. Cloud iPhones only.
 - `list_imessages(limit=20, direction=None, since=None)` - A cloud iPhone's iMessages, newest first: what it sent and what has arrived. A reply shows up a few seconds after it reaches the phone. Cloud iPhones only.
@@ -331,6 +332,19 @@ the user. Check `supports('device.wake')` first; an older host lists no such
 op, and its refusal is `The iPhone is locked. Unlock it on the phone ...`.
 There, `home()` is the one thing to try.
 
+**The on-screen keyboard.** Some apps show controls only while the
+on-screen keyboard is up; TikTok is one. `toggle_keyboard()` shows the
+keyboard when it is hidden and hides it when it is shown, with the same
+press as the dashboard's Keyboard button. It is a blind toggle: iOS does not
+say whether the keyboard is up, so each call flips it, a second call puts it
+back, and a call that is retried flips it again. It returns `True` once the
+key is pressed, which says nothing about which way the keyboard went. Look
+with `screen()` or `screenshot()` after each call, and before calling it
+again after an error, because the press may have landed. It does not focus
+a text field; tap the field for that. Check `supports('input.keyboard')`
+first. It is false on an older host, which lists no such op, and on every
+phone but a cloud iPhone; `toggle_keyboard()` raises `Unsupported` there.
+
 The client posts `{"op", "kw"}` to `<control url>/op` and reads the host's
 list from `GET <control url>/ops` (`remote.py`). `supports(op)` is that list.
 `send` of an op the host did not list raises `Unsupported` before the POST
@@ -351,6 +365,7 @@ documents or decodes.
 | `input.scroll` | `x, y, dy, dx, steps` | host result. Content-space deltas. |
 | `input.keys` | `combo` | host result |
 | `input.text` | `s, delay, keystrokes` | host result. Timeout `max(60, 0.2 * len(s) + 30)` seconds. |
+| `input.keyboard` | | `True` once the key is pressed. Shows the on-screen keyboard when it is hidden and hides it when it is shown. A blind toggle: each call flips it, and `True` never says which way. Does not focus a text field. |
 | `nav.home` / `nav.back` / `nav.recents` | | host result, or `Unsupported` when the host says `unsupported` |
 | `apps.launch` | `name`, `fresh` | app id. Timeout 90s. |
 | `apps.current` | | app id or None |
