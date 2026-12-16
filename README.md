@@ -23,37 +23,24 @@
 
 ---
 
-Enable Claude Code, Codex, or any agent to use your real phone. The agent can
-scroll, tap, type, and read your phone with no jailbreak, no Xcode, and nothing
-installed on the phone.
+# Give your agent a phone
 
-> **iPhone** through the Mac's iPhone Mirroring window <br/>
-> **Android** over adb from macOS, Linux or Windows <br/>
-> **Phone Harness Cloud** phone: an Android over adb, or an iPhone over HTTPS
+Phone Harness lets computer-use and vision-based agents, Claude Code, Codex, or
+any agent use a real iPhone or Android: look at the screen, read its text, tap,
+type, and swipe. No jailbreak, no Xcode, and nothing to install on the phone.
 
-```
-  ● agent: wants to open Weather
-  │
-  ● find_text("Weather") → (400, 468)
-  │
-  ● tap(400, 468) → reads the screen → forecast is up
-  ✓ done
-```
+> **Your iPhone** through the Mac's iPhone Mirroring window <br/>
+> **Your Android** over adb from macOS, Linux or Windows <br/>
+> **A cloud iPhone** from Phone Harness Cloud, driven over HTTPS from any OS <br/>
+> **A cloud Android** from Phone Harness Cloud, over adb
 
-Try [Phone Harness Cloud](https://phone-harness.com/dashboard?utm_source=github&utm_medium=readme&utm_campaign=cloud) → Hosted iPhones and Androids with stealth, real numbers, 2FA, and unlimited devices
+Drive one from the CLI, or a cloud phone from the [MCP server](https://github.com/phone-harness/mcp) or the [HTTPS API](setup/api.md). Docs: [phone-harness.com/docs](https://phone-harness.com/docs?utm_source=github&utm_medium=readme&utm_campaign=docs).
 
-Get started by sending the [setup prompt](https://phone-harness.com?utm_source=github&utm_medium=readme&utm_campaign=setup-prompt) to your
-coding agent.
-
-## Demo
-
-**Task:** "Buy me a Waymo to Delah Coffee from my current location."
-
-<img src="https://raw.githubusercontent.com/phone-harness/media/main/phone-harness/demo-waymo.gif?v=6f742c0" width="100%" alt="An agent orders a Waymo to Delah Coffee on a real iPhone through phone-harness">
+**For agents:** install with the setup prompt below, then follow [onboarding.md](onboarding.md). `phone-harness skill` is the guide to every helper.
 
 ## Setup
 
-For the CLI, send this setup prompt to your agent (Claude Code, Codex, Grok Bot, and more):
+For the CLI, send this setup prompt to your agent:
 
 ```text
 Install or upgrade phone-harness to the latest stable version with uv using Python 3.12, register the skill from `phone-harness skill`, then read https://github.com/phone-harness/phone-harness/blob/main/onboarding.md and walk me through it. Follow https://github.com/phone-harness/phone-harness/blob/main/install.md if setup or connection fails.
@@ -71,11 +58,21 @@ The agent installs the CLI, asks which phone to use, and walks you through the s
 
 **MCP:** add `https://mcp.phone-harness.com/mcp` to any MCP client ([setup](https://github.com/phone-harness/mcp)). Cloud Android and iPhone only for now.
 
+**API:** an agent that can make HTTPS requests but cannot install anything drives a cloud phone through the API: [setup/api.md](setup/api.md).
+
 **Hermes Agent:** `hermes plugins install phone-harness/phone-harness/integrations/hermes`. See [integrations/hermes](integrations/hermes/README.md).
 
 **OpenClaw:** `openclaw plugins install clawhub:phone-harness`. See [integrations/openclaw](integrations/openclaw/README.md).
 
-## Usage
+## How an agent sees and acts
+
+With the CLI, the agent writes short Python scripts, with the helpers already imported:
+
+- **See:** `screenshot()` saves a PNG of the screen and prints its path, for the agent to look at. `screen()` lists the text on screen, each with a tap-ready center.
+- **Tap:** `tap(x, y)`, `tap_text("Settings")`, or `tap_image_point(x, y)` for a point taken from the screenshot, such as an icon with no text.
+- **Type:** `type_text("hello")` into the focused field, then `press("enter")`.
+- **Swipe and scroll:** `swipe("left")` flicks pages and carousels; `scroll("down")` moves a list.
+- **Navigate:** `open_app("Notes")`, `home()`, and `wait_for_text("Done")` to wait for a screen.
 
 ```bash
 phone-harness <<'PY'
@@ -86,13 +83,13 @@ print([o["text"] for o in screen()][:10])
 PY
 ```
 
-Helpers are pre-imported; [helpers.py](src/phone_harness/helpers.py) has the full list. The agent saves its own helpers in `~/.phone-harness/agent-workspace`.
+[helpers.py](src/phone_harness/helpers.py) has the full list. The agent saves its own helpers in `~/.phone-harness/agent-workspace`.
 
-## Phone Harness Cloud
+## Get a phone
 
-No phone on your desk, or need more than one? [Phone Harness Cloud](https://phone-harness.com/dashboard?utm_source=github&utm_medium=readme&utm_campaign=cloud-section) hosts them for you:
+No phone on your desk, or need more than one? [Phone Harness Cloud](https://phone-harness.com/dashboard?utm_source=github&utm_medium=readme&utm_campaign=cloud-section) hosts them:
 
-- **Android phones** on demand: a fresh one per session, or a saved phone that keeps its apps and logins.
+- **Cloud Android phones:** a temporary one for a session, or a saved phone that keeps its apps and logins.
 - **Dedicated real iPhones**, driven over HTTPS from any OS.
 - **A live view** of the phone in your browser while the agent works.
 
@@ -107,51 +104,34 @@ PY
 phone-harness cloud stop             # ends the session; a saved Android is written back
 ```
 
-The same helpers drive a cloud phone: an Android over adb, an iPhone over HTTPS. `cloud start` takes a phone's name or id from `cloud ls`, or `ios` / `android`; with none it starts a temporary Android. `phone-harness cloud` lists every command.
+The same helpers drive a cloud phone: an Android over adb, an iPhone over HTTPS. `cloud start` takes a phone's name or id from `cloud ls`, or `ios` / `android`; with none it starts a temporary Android. `phone-harness cloud` lists every command. To get a cloud iPhone on your account, see [iPhone](https://phone-harness.com/docs/guides/iphone?utm_source=github&utm_medium=readme&utm_campaign=docs-iphone) in the docs.
 
-No cloud iPhone on the account yet, or need more of them? Reserve them with a $20 per phone refundable deposit. The command prints a quote, which is the authoritative figure, and a Stripe Checkout link. You pay in your browser, and that payment is what holds your place in the queue, which is in the order deposits were paid; the CLI never pays for you.
+## Several phones
 
-```bash
-phone-harness cloud reserve --type iphone --plan monthly --qty 2 \
-  --use-case "Testing our app on real iPhones" --open
-phone-harness cloud reservations             # status, place in the queue, deposit, when it was paid
-phone-harness cloud reservations cancel ID   # leave the queue; the deposit still held goes back to the card that paid
-```
+Cloud phones run side by side: iPhones run beside Android phones and beside each other. Each iPhone takes one session at a time, and the account's `session_limit` caps how many sessions run at once.
 
-`--type` is `iphone` or `iphone-esim`, and `--plan` is `monthly` or `annual`. Reservations are for iPhones only (with or without eSIM). Cloud Android emulators are on the $20 plan and are not reserved. The plan starts when a phone is handed over; the deposit comes off its first bill and is then no longer refundable. An account can have five unpaid reservations an hour, and cancelling one does not free a place.
-
-A cloud iPhone can also send and receive iMessages: iMessage only, no SMS. Phone Harness switches it on for each phone on request, free. Recipients see a message come from the phone's number when it has an eSIM, and otherwise from its Apple Account's email address.
+When more than one session can be up, pin each agent to its own phone with `--session SID` (or `PHONE_HARNESS_SESSION`), so parallel agents do not mix up phones:
 
 ```bash
-phone-harness cloud imessage request                  # ask for iMessage on the account's iPhone
-phone-harness cloud imessage setup                    # once it is on: pair the phone, once
-phone-harness cloud imessage send ios +14155550123 "On my way"
-phone-harness cloud imessage list                     # what it sent and received, newest first
-phone-harness cloud imessage watch                    # each text that arrives, as one line of JSON
+phone-harness cloud start PHONE      # a name or id from `cloud ls`
+phone-harness --session SID <<'PY'   # SID: the session, as `cloud ls` shows it
+print(screenshot())
+PY
 ```
 
-To receive texts, nothing has to be hosted: `watch` prints each message that arrives, once, as one line of JSON on stdout, and nothing else (notes and errors go to stderr). Each read waits on the API until a message arrives. `watch` is `list --follow --json`, and `phone-harness imessage watch` is short for `phone-harness cloud imessage watch`. It runs until Ctrl-C, or until what reads it goes away:
+## iMessage
 
-```bash
-phone-harness imessage watch | head -n 1      # wait for the next text, print it, and end
-```
+A cloud iPhone can also send and receive iMessages, once Phone Harness switches iMessage on for that phone, on request, free. Use it from the [MCP server](https://phone-harness.com/docs/guides/mcp-server?utm_source=github&utm_medium=readme&utm_campaign=docs-mcp) or the API; see [iMessage](https://phone-harness.com/docs/guides/imessage?utm_source=github&utm_medium=readme&utm_campaign=docs-imessage) in the docs.
 
-A script reads the messages line by line:
+## Demo
 
-```python
-import json, subprocess
+**Task:** "Buy me a Waymo to Delah Coffee from my current location."
 
-watch = subprocess.Popen(["phone-harness", "cloud", "imessage", "watch"], stdout=subprocess.PIPE, text=True)
-for line in watch.stdout:               # one new message a line, as it arrives
-    message = json.loads(line)
-    print(message["from"], message["text"])
-```
-
-`list --follow` waits for new messages the same way and prints each once, as it arrives, in a table; with `--json`, stdout is JSON Lines, as from `watch`.
+<img src="https://raw.githubusercontent.com/phone-harness/media/main/phone-harness/demo-waymo.gif?v=6f742c0" width="100%" alt="An agent orders a Waymo to Delah Coffee on a real iPhone through phone-harness">
 
 ## How it works
 
-Every phone sits behind the same helpers, so a script written for one runs on the others.
+The helpers are the same on every phone; what differs is how each one sees and touches the screen. A few need something only some phones have: `ui()` reads the accessibility tree and `back()` presses Back, so both are Android only.
 
 - **iPhone:** captures the iPhone Mirroring window, reads it with Apple's Vision OCR, and sends taps, swipes and typing as input events.
 - **Android:** adb for screenshots and input, the accessibility tree for text. USB or Wi-Fi.
@@ -167,6 +147,10 @@ Every phone sits behind the same helpers, so a script written for one runs on th
   vision-capable model.
 - No multi-touch, no camera or Face ID flows. DRM video renders black.
 - Connecting the phone is always the user's job.
+
+## License
+
+MIT, see [LICENSE](LICENSE). To work on phone-harness itself, see [Working from a checkout](install.md#working-from-a-checkout-contributors).
 
 ## Sponsor
 

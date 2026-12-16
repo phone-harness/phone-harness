@@ -28,7 +28,9 @@ DEPOSIT = "$20"
 # a request for an Android with. Every doc that explains reserving says it in
 # those words. It names a price of its own, the Android plan's.
 ANDROID_PLAN = "$20"
-RESERVING = ("README.md", "SKILL.md", "install.md", "onboarding.md", "setup/cloud.md", "setup/api.md")
+# The docs that explain reserving. Not README.md: it describes the latest
+# release on PyPI, and `cloud reserve` is not in one yet.
+RESERVING = ("SKILL.md", "install.md", "onboarding.md", "setup/cloud.md", "setup/api.md")
 FIGURES = {RATE, GRANT, *IPHONE, DEPOSIT, ANDROID_PLAN}
 FIGURE = re.compile(r"(?<![\w$])\$\d+(?:,\d{3})*(?:\.\d+)?|(?<![\w.])\d+(?:\.\d+)?¢")
 
@@ -78,7 +80,7 @@ class PricingCopy(unittest.TestCase):
             self.assertNotIn("Reservations are for", read(name), name)
 
     def test_the_limit_on_unpaid_reservations_is_stated_where_reserving_is_explained(self):
-        for name in ("README.md", "SKILL.md", "setup/cloud.md", "setup/api.md"):
+        for name in ("SKILL.md", "setup/cloud.md", "setup/api.md"):
             text = read(name).lower()
             self.assertRegex(text, r"five unpaid reservations an hour", name)
             self.assertRegex(text, r"cancelling one does\s+not free a place", name)

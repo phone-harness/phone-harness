@@ -3076,10 +3076,9 @@ class Docs(unittest.TestCase):
                 self.assertIn(language, text, path)
         self.assertEqual(stated, 4)
 
-    def test_the_help_and_the_readme_say_watch_is_json_lines_that_wait_on_the_api(self):
+    def test_the_help_says_watch_is_json_lines_that_wait_on_the_api(self):
         help_text = " ".join(cloud._cloud_parsers()["imessage"].format_help().split())
         usage = " ".join(cloud.CLI_USAGE.split())
-        readme = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
         top = " ".join(run.USAGE.split())
         for text in (help_text, usage):
             self.assertIn("list --follow waits" if text is help_text else "wait for new messages", text)
@@ -3093,15 +3092,6 @@ class Docs(unittest.TestCase):
                       "nothing else", usage)
         self.assertIn("phone-harness imessage ... a cloud iPhone's iMessages, short for `cloud imessage ...`: "
                       "`imessage watch` prints each text that arrives as a line of JSON", top)
-        self.assertIn("To receive texts, nothing has to be hosted: `watch` prints each message that arrives, once, "
-                      "as one line of JSON on stdout, and nothing else (notes and errors go to stderr). Each read "
-                      "waits on the API until a message arrives. `watch` is `list --follow --json`, and "
-                      "`phone-harness imessage watch` is short for `phone-harness cloud imessage watch`", readme)
-        self.assertIn("phone-harness imessage watch | head -n 1", readme)
-        # The README's example reads the lines in a script, one message at a time.
-        self.assertIn('["phone-harness", "cloud", "imessage", "watch"]', readme)
-        self.assertIn("for line in watch.stdout:", readme)
-        self.assertIn("message = json.loads(line)", readme)
 
     def test_nothing_tells_anybody_to_build_a_shortcut(self):
         """Phone Harness puts the shortcuts and the automation on a phone."""
