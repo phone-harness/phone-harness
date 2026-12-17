@@ -16,6 +16,25 @@ def image_size(path):
     return int(props["PixelWidth"]), int(props["PixelHeight"])
 
 
+def thumbnail(path, w=32, h=72):
+    """The image averaged down to w x h grey pixels, as bytes.
+
+    Averaging washes out the compression noise in the Mirroring stream, so two
+    captures of an unchanged screen come out within a few levels of each other
+    even though their PNG bytes differ.
+    """
+    src = Quartz.CGImageSourceCreateWithURL(NSURL.fileURLWithPath_(path), None)
+    img = Quartz.CGImageSourceCreateImageAtIndex(src, 0, None) if src else None
+    if img is None:
+        raise RuntimeError(f"cannot read image {path}")
+    buf = bytearray(w * h)
+    ctx = Quartz.CGBitmapContextCreate(
+        buf, w, h, 8, w, Quartz.CGColorSpaceCreateDeviceGray(), Quartz.kCGImageAlphaNone)
+    Quartz.CGContextSetInterpolationQuality(ctx, Quartz.kCGInterpolationHigh)
+    Quartz.CGContextDrawImage(ctx, Quartz.CGRectMake(0, 0, w, h), img)
+    return bytes(buf)
+
+
 def recognize(path, window):
     """OCR a capture of `window` ({x, y, w, h} screen points).
 
