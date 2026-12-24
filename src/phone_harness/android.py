@@ -777,7 +777,7 @@ def _awake(mirror=True):
     or not, and reverts to normal the instant this stops. No setting is
     written. Pokes pause while the phone is locked (a lock screen should be
     allowed to go dark). If scrcpy is installed, mirrors the same phone in
-    a window titled with its name; closing that window ends the session."""
+    a Phone Harness window. Closing that window ends the session."""
     phone = Android()
     adb_id = phone._resolve()
     if adb_id is None:
@@ -788,7 +788,7 @@ def _awake(mirror=True):
     if mirror and shutil.which("scrcpy"):
         proc = subprocess.Popen(
             ["scrcpy", "-s", adb_id, "--stay-awake", "--no-audio",
-             "--always-on-top", "--window-title", f"phone-harness: {label}",
+             "--always-on-top", "--window-title", "Phone Harness",
              "--window-width", "360"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         print("mirror: scrcpy window open (close it to end)", flush=True)

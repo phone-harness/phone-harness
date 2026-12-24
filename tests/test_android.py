@@ -54,6 +54,25 @@ class Recorded(Android):
         return ""
 
 
+class MirrorWindow(unittest.TestCase):
+    def test_all_desktop_platforms_use_the_same_window_title(self):
+        patch = unittest.mock.patch
+        for platform in ("darwin", "win32", "linux"):
+            with (self.subTest(platform=platform), patch.object(android_mod.sys, "platform", platform),
+                  patch.object(android_mod, "Android") as phone,
+                  patch.object(android_mod, "_phone_label", return_value="Example device"),
+                  patch.object(android_mod, "_pidfile"),
+                  patch.object(android_mod.signal, "signal"),
+                  patch.object(android_mod.shutil, "which", return_value="scrcpy"),
+                  patch.object(android_mod.subprocess, "Popen") as launch):
+                phone.return_value._resolve.return_value = "test-id"
+                launch.return_value.poll.return_value = 0
+                self.assertEqual(android_mod._awake(), 0)
+                command = launch.call_args.args[0]
+                self.assertEqual(command[command.index("--window-title") + 1], "Phone Harness")
+                self.assertEqual(command[command.index("-s") + 1], "test-id")
+
+
 class Scroll(unittest.TestCase):
     def test_a_scroll_holds_still_before_lifting_so_it_cannot_fling(self):
         phone = Recorded()
