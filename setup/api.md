@@ -36,6 +36,8 @@ curl -s -H "$C" -H 'Content-Type: application/json' \
   -d '{"op":"device.wake","kw":{}}' $CONTROL_URL/op   # wake it; "state" is "ready" when it takes input
 curl -s -H "$C" -H 'Content-Type: application/json' \
   -d '{"op":"url.open","kw":{"url":"https://example.com"}}' $CONTROL_URL/op  # open an https link in Safari
+curl -s -H "$C" -H 'Content-Type: application/json' \
+  -d '{"op":"input.keyboard","kw":{}}' $CONTROL_URL/op  # show or hide the on-screen keyboard: a blind toggle
 ```
 
 A cloud iPhone that has been left alone goes to sleep: its screen is off, or
@@ -47,6 +49,18 @@ These phones are set up with no passcode: there is none to send, and none to
 ask the user for.
 `url.open` takes an https link only, of at most 4096 characters, with no
 spaces; a link is often a credential, so do not print it.
+
+`input.keyboard` shows the on-screen keyboard when it is hidden and hides it
+when it is shown, with the same press as the dashboard's Keyboard button.
+Some apps show controls only while the keyboard is up; TikTok is one. It
+takes no arguments (any argument is refused with a 400) and answers
+`{"result": true}` once the key is pressed. It is a blind toggle: the phone
+does not say whether its keyboard is up, so each request flips it, a second
+puts it back, and a retried one flips it again. `true` says nothing about
+which way it went: read the screen (`screen.text` or `screen.capture`) after
+each request, and before repeating one whose answer was lost. It does not
+focus a text field. A phone whose `/ops` does not list `input.keyboard`
+answers it with a 400 and `"unsupported": true`.
 
 The same `{"op", "kw"}` body can be posted to `$API/sessions/SID/op` with the
 API key in place of the control token; the MCP server drives a phone that way.
