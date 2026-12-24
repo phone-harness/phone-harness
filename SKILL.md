@@ -821,6 +821,11 @@ events into it for hands. All coordinates are global macOS screen points.
   label and nothing happens; the icon is ~35 points above it. Use
   `tap_icon("Weather")` (agent helper) on the Home Screen; `tap_text` works
   for in-app buttons and list rows.
+- **Texting someone:** `text_contact("Sam Lee", "running late")` (agent helper)
+  opens Messages, finds the saved contact, types the message and sends it,
+  in one call. Anything short of an exact full name raises and sends
+  nothing; the near matches are on the exception's `.candidates`. `send=False` stops with the text typed and
+  unsent. It returns `{to, text, sent, status}`.
 - **`type_text` pastes; it does not type.** The keystroke path runs through
   iOS autocorrect, which rewrites words as they land ("Thu" becomes "thru").
   Pass `keystrokes=True` for fields that need real key events. The typed text

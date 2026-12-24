@@ -697,18 +697,40 @@ def wait_for_app(app_id, timeout=10.0, interval=0.3):
         time.sleep(interval)
 
 
+def _thumbnail(path):
+    """Downscaled frame for comparing captures, or None where it isn't available
+    (anywhere but macOS)."""
+    try:
+        from . import ocr
+        return ocr.thumbnail(path)
+    except Exception:
+        return None
+
+
+# Largest per-pixel gap, out of 255, between two thumbnails of the same screen.
+# Stream noise on a settled screen stays under 10; one typed character is over 100.
+_SAME_SCREEN = 24
+
+
 def wait_stable(timeout=6.0, interval=0.5, settle=2):
     """Wait until `settle` consecutive captures are identical (animation done).
-    The status-bar clock ticks once a minute, so near-misses are rare."""
-    prev, same = None, 0
+    iPhone Mirroring is a video stream, so two captures of a still screen never
+    match byte for byte; on macOS they count as identical when their
+    thumbnails agree. The status-bar clock ticks once a minute, so near-misses
+    are rare."""
+    prev, prev_thumb, same = None, None, 0
     deadline = time.time() + timeout
     while time.time() < deadline:
         path, _ = send("screen.capture")
         digest = hashlib.md5(Path(path).read_bytes()).hexdigest()
-        same = same + 1 if digest == prev else 0
+        thumb = _thumbnail(path)
+        match = digest == prev or (
+            thumb is not None and prev_thumb is not None
+            and max(map(lambda a, b: abs(a - b), thumb, prev_thumb)) <= _SAME_SCREEN)
+        same = same + 1 if match else 0
         if same >= settle - 1:
             return True
-        prev = digest
+        prev, prev_thumb = digest, thumb
         time.sleep(interval)
     return False
 
