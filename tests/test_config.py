@@ -64,6 +64,22 @@ class ConfigSetBooleanTests(unittest.TestCase):
         self.assertEqual(out, ["telemetry = false"])
         self.assertIs(config.get("telemetry"), False)
 
+    def test_set_string_builtin_preserves_json_like_strings(self):
+        for raw in ("0", "false", "null", "1e5", "0e1234", "12345"):
+            with self.subTest(value=raw):
+                res = config.set("cloud.phone", raw)
+                self.assertIsInstance(res, str)
+                self.assertEqual(res, raw)
+                val, source = config.lookup("cloud.phone")
+                self.assertEqual(val, raw)
+                self.assertEqual(source, "file")
+                data = json.loads(self.config_file.read_text(encoding="utf-8"))
+                self.assertEqual(data["cloud"]["phone"], raw)
+
+    def test_set_custom_key_still_parses_json_scalars(self):
+        self.assertEqual(config.set("custom.limit", "25"), 25)
+        self.assertIs(config.set("custom.flag", "true"), True)
+
 
 if __name__ == "__main__":
     unittest.main()
