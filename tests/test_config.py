@@ -65,5 +65,44 @@ class ConfigSetBooleanTests(unittest.TestCase):
         self.assertIs(config.get("telemetry"), False)
 
 
+class EnvFileEncodingTests(unittest.TestCase):
+    """A `.env` written by a Windows shell must not crash the import.
+
+    Windows PowerShell 5.1 redirection writes UTF-16LE with a BOM, which a
+    utf-8 read rejects; the loader runs at import, so the decode error used to
+    take the whole CLI down before it could say anything.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.workspace = Path(self.tmp.name)
+        patcher = patch("phone_harness.workspace.agent_workspace",
+                        return_value=self.workspace)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("PHONE_HARNESS_PLATFORM", None)
+
+    def test_utf16_env_written_by_powershell_is_read(self):
+        (self.workspace / ".env").write_bytes(
+            "PHONE_HARNESS_PLATFORM=android\r\n".encode("utf-16"))
+        config._load_env_files()
+        self.assertEqual(os.environ.get("PHONE_HARNESS_PLATFORM"), "android")
+
+    def test_utf8_env_with_a_bom_is_still_read(self):
+        (self.workspace / ".env").write_bytes(
+            "PHONE_HARNESS_PLATFORM=ios\n".encode("utf-8-sig"))
+        config._load_env_files()
+        self.assertEqual(os.environ.get("PHONE_HARNESS_PLATFORM"), "ios")
+
+    def test_undecodable_env_is_skipped_instead_of_crashing(self):
+        (self.workspace / ".env").write_bytes(b"PHONE_HARNESS_PLATFORM=android\n\xff\xfe\xff")
+        config._load_env_files()
+        self.assertIsNone(os.environ.get("PHONE_HARNESS_PLATFORM"))
+
+
 if __name__ == "__main__":
     unittest.main()
