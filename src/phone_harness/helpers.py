@@ -504,14 +504,16 @@ def scroll_collect(extract=None, key=None, direction="down", amount=0.6,
     - extract(boxes) -> list of items for the current screen. Default returns
       each content text line, so a bare scroll_collect() gathers all text.
     - key(item) -> hashable de-dup key (default: the item itself).
-    - Stops after `end_after` consecutive scrolls that yield NO NEW ITEMS (the
-      settle window already gave lazy-load a chance), or `max_scrolls`.
+    - Stops after `end_after` consecutive scrolls that yield NO NEW ITEMS and
+      show NO NEW TEXT (the settle window already gave lazy-load a chance), or
+      `max_scrolls`.
 
-    The end condition is your extractor running dry, not a pixel judgement
-    about whether a scroll counts as a scroll. That works on a list, which
-    translates, and on a feed, which swaps to the next item -- both are
-    progress, and only your extractor knows whether progress produced anything
-    you wanted.
+    The end condition is the list running dry, not a pixel judgement about
+    whether a scroll counts as a scroll. That works on a list, which
+    translates, and on a feed, which swaps to the next item -- both show text
+    this walk has not seen. Your extractor finding nothing is not the end: the
+    rows it wants can be many screens apart. On a feed that never ends, pass a
+    `max_scrolls` you are willing to wait for.
 
     Returns {items, stop, scrolls}. `stop` is 'reached-end' or 'max-scrolls'.
     Use amount < 1.0 so screens overlap and no row falls between captures.
@@ -519,7 +521,7 @@ def scroll_collect(extract=None, key=None, direction="down", amount=0.6,
     extract = extract or (lambda boxes: [o["text"].strip() for o in boxes
                                          if o["text"].strip()])
     key = key or (lambda x: x)
-    seen, order = set(), []
+    seen, order, seen_text = set(), [], set()
 
     def ingest(boxes):
         new = 0
@@ -532,14 +534,18 @@ def scroll_collect(extract=None, key=None, direction="down", amount=0.6,
             new += 1
         return new
 
-    ingest(_content_texts())
+    boxes = _content_texts()
+    ingest(boxes)
+    seen_text |= _text_set(boxes)
     stale = 0
     for i in range(1, max_scrolls + 1):
         res = scroll_screen(direction, amount, settle, at=at)
         new = ingest(res["boxes"])
+        new_text = _text_set(res["boxes"]) - seen_text
+        seen_text |= new_text
         if on_progress:
             on_progress(i, len(order), new)
-        if new:
+        if new or new_text:
             stale = 0
         else:
             stale += 1

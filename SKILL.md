@@ -196,8 +196,9 @@ PY
 - **Walking a list:** `scroll_until(done)` stops when your predicate on the
   visible boxes is met; `scroll_collect(extract, key=...)` walks and de-dupes,
   returning `{items, stop, scrolls}` with `stop` of `'reached-end'` or
-  `'max-scrolls'`. Both end on YOUR check, so an extractor that misses rows
-  ends the walk early. `scroll_screen()` is the single step and returns
+  `'max-scrolls'`. The walk ends when scrolling shows no new text, so the rows
+  your extractor wants can be many screens apart; on a feed that never ends,
+  pass `max_scrolls`. `scroll_screen()` is the single step and returns
   `{before, after, boxes}` for you to judge. `at=` aims the gesture at an
   inner list or strip; only the scroll view under that point moves.
 - **`type_text` needs a focused field** on every phone. Tap the field, wait for
