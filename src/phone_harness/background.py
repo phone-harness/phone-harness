@@ -222,6 +222,21 @@ def drag(x1, y1, x2, y2, duration=0.35, steps=14):
     _emit(_LMOUSE_UP, x2, y2, pid, win)
 
 
+def _scroll_tap():
+    """(tap, mouse moves, settle, linger): where scroll events are posted.
+
+    Seen on macOS 27.3: when CGPreflightPostEventAccess() is False, events
+    posted at the HID tap vanish without an error, although `doctor` is all
+    clear and taps work (taps go through SkyLight, not CGEventPost). The same
+    events posted at the session tap reach the window. The mouse-move has to
+    go there as well; with only the wheel events moved, scrolling was on and
+    off. With access granted, nothing changes: the HID tap, as before.
+    """
+    if Quartz.CGPreflightPostEventAccess():
+        return Quartz.kCGHIDEventTap, 1, 0.05, 0.15
+    return Quartz.kCGSessionEventTap, 3, 0.15, 0.3
+
+
 def scroll_wheel(dy, x, y, steps=6, dx=0):
     """Scroll by borrowing the mouse pointer, not the focus.
 
@@ -247,8 +262,11 @@ def scroll_wheel(dy, x, y, steps=6, dx=0):
     with Finder active throughout. Warping costs the user their pointer for
     ~0.3s, which is a great deal cheaper than an activation, and immeasurably
     cheaper than opening a random row in whatever app is on screen.
+
+    Which tap the events are posted at matters too: see _scroll_tap().
     """
     _ctx()                       # window must exist; raises with a clear message
+    tap_at, moves, settle, linger = _scroll_tap()
 
     # A scroll goes to whatever window is under the cursor, so the phone window
     # has to be the one on top at that point. It is not enough to move the
@@ -271,19 +289,21 @@ def scroll_wheel(dy, x, y, steps=6, dx=0):
     # The warp moves the pointer but does NOT re-run the hit-test that decides
     # which window a scroll belongs to. Without this event the scroll is
     # delivered to whatever was under the cursor before, and nothing moves.
-    mv = Quartz.CGEventCreateMouseEvent(
-        None, Quartz.kCGEventMouseMoved, Quartz.CGPointMake(x, y), 0)
-    Quartz.CGEventPost(Quartz.kCGHIDEventTap, mv)
-    time.sleep(0.05)
+    for i in reversed(range(moves)):
+        mv = Quartz.CGEventCreateMouseEvent(
+            None, Quartz.kCGEventMouseMoved, Quartz.CGPointMake(x + i, y), 0)
+        Quartz.CGEventPost(tap_at, mv)
+        time.sleep(0.02 if moves > 1 else 0)
+    time.sleep(settle)
     try:
         for _ in range(steps):
             ev = Quartz.CGEventCreateScrollWheelEvent(
                 None, Quartz.kCGScrollEventUnitPixel, 2,
                 int(dy / steps), int(dx / steps))
             Quartz.CGEventSetLocation(ev, Quartz.CGPointMake(x, y))
-            Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+            Quartz.CGEventPost(tap_at, ev)
             time.sleep(0.03)
-        time.sleep(0.15)         # let the pan land before the pointer leaves
+        time.sleep(linger)       # let the pan land before the pointer leaves
     finally:
         Quartz.CGWarpMouseCursorPosition(home)
         if prev is not None and prev.bundleIdentifier() != (
