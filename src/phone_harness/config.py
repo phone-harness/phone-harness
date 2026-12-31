@@ -49,19 +49,37 @@ VERSION = 1
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
 
+def _read_env_text(path):
+    """A `.env`'s text, decoded from the encodings a shell may have written it in.
+
+    Windows PowerShell 5.1 redirection writes UTF-16LE with a BOM, which a
+    utf-8 read rejects; UTF-8 with or without a BOM is the norm everywhere
+    else. Anything else raises UnicodeDecodeError for the caller to name."""
+    raw = path.read_bytes()
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16")
+    return raw.decode("utf-8-sig")
+
+
 def _load_env_files():
     """KEY=value lines from <repo>/.env and <agent-workspace>/.env into the
     environment, without overriding what is already set. No dependency; a
     `#` line is a comment, quotes around a value are stripped.
 
     The workspace path is the same one the helpers use, so a missing
-    directory is seeded before its `.env` is read."""
+    directory is seeded before its `.env` is read. A file that is neither
+    UTF-8 nor UTF-16 is named on stderr and skipped: the loader runs at
+    import, so a decode error here would take the whole CLI down."""
     from .workspace import agent_workspace
     workspace = agent_workspace()
     for path in (_REPO_ROOT / ".env", workspace / ".env"):
         try:
-            text = path.read_text(encoding="utf-8-sig")
+            text = _read_env_text(path)
         except OSError:
+            continue
+        except UnicodeDecodeError:
+            print(f"phone-harness: ignoring {path}: not UTF-8 or UTF-16 text",
+                  file=sys.stderr)
             continue
         for line in text.splitlines():
             line = line.strip()
