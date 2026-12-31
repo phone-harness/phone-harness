@@ -685,6 +685,21 @@ def wait_for_text(query, timeout=10.0, exact=False, interval=0.5):
         time.sleep(interval)
 
 
+def wait_for_text_gone(query, timeout=10.0, exact=False, interval=0.5):
+    """Poll until `query` is no longer visible; -> True/False.
+
+    Use this after navigation or submission to verify that a loading label,
+    dialog, or stale screen has disappeared instead of sleeping and hoping.
+    """
+    deadline = time.time() + timeout
+    while True:
+        if not find_text(query, exact=exact):
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(interval)
+
+
 def wait_for_app(app_id, timeout=10.0, interval=0.3):
     """Poll until `app_id` is the foreground app; -> True/False. A ~0.1s check
     on Android; Unsupported where the device exposes no foreground app."""
