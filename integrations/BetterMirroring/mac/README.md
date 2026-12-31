@@ -80,6 +80,8 @@ leaves the system pairing intact.
 | What happened | What to do |
 | --- | --- |
 | The iPhone went to sleep or stopped mirroring | Keep the tab open. At **Ready to reconnect**, unlock the phone and choose the same receiver in **Screen Mirroring**. Use the code shown in the tab if asked. |
+| **Wide picture · Control paused** | Bluetooth stays connected. Rotate the iPhone to portrait. If it is already upright, quit the app you just opened on the iPhone and open it again. Then click **Enable Control**. |
+| **Connected · No new picture** | The stream is still open, so don’t choose the receiver again. Unlock the iPhone, or quit and reopen its current app. Then click **Enable Control**. If the picture doesn’t return, stop and restart Screen Mirroring. |
 | You stopped the receiver or closed its tab | Click **+ → Saved on this Mac → Reconnect** and choose the new receiver on the iPhone. |
 | Video works but control is off | If needed, select the phone in **Paired Devices…**. Check the receiver on that iPhone and click **Enable Control**. |
 | The phone was manually disconnected | Reconnect the Mac in **AssistiveTouch → Devices → Bluetooth Devices** on the iPhone. |

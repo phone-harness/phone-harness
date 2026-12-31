@@ -21,6 +21,10 @@ from preview_ui import (BRAND, INK, MUTED, PAIRING_PATH, PAIRING_TIP, PAPER, ZOO
                         appearance_index, apply_appearance, artwork, button, label, session_button)
 
 
+# A wide picture isn't always rotation. Some apps send one with the phone upright.
+WIDE_HELP = "Rotate to portrait, or quit and reopen the app."
+
+
 def image_for_frame(frame):
     """Keep the latest frame in memory. PyAV buffers can have padded rows."""
     plane = frame.reformat(format="bgra").planes[0]
@@ -591,7 +595,7 @@ class Preview(F.NSObject):
             reason = ("Waiting for Bluetooth input." if self.existing_link() else
                       "Open Retry or Reconnect." if self.stalled else "Check both codes or open Pairing Help.")
         elif self.last[0] >= self.last[1]:
-            reason = "Rotate the iPhone to portrait."
+            reason = WIDE_HELP
         else:
             self.message(f"{kind} not sent · Enable Control")
             return
@@ -623,6 +627,21 @@ class Preview(F.NSObject):
             # Stopping input releases this association without erasing the
             # saved profile or stopping the AirPlay stream.
             self.phone = Phone(viewed=bool(self.last))
+
+    @objc.python_method
+    def pause_control(self):
+        """Turn input off. Keep only an already verified, still subscribed peer."""
+        device = self.device
+        if not (device and device.ready() and self.phone.subscriber
+                and self.phone.subscriber == str(device.peer.identifier()) and not device.pending):
+            self.disconnect()
+            return False
+        if self.controls:
+            self.controls.release()
+            self.controls = None
+        if self.dashboard and self.window.firstResponder() == self.tile.canvas:
+            self.window.makeFirstResponder_(None)
+        return True
 
     @objc.python_method
     def enable_control(self):
@@ -1084,6 +1103,8 @@ class Preview(F.NSObject):
     def update_panel(self, live):
         session = self.session
         active = bool(self.controls)
+        # The stream is still open, but its last picture is too old to use.
+        frozen = bool(self.video_screen) and not live and not session.stopping
         choice = self.control_choice() if live else None
         self.show_control_choice(choice)
         link = self.existing_link()
@@ -1097,6 +1118,8 @@ class Preview(F.NSObject):
             self.reloaded_from = None
         if self.reloaded_from and session.pin:
             self.welcome.guide.setStringValue_(f"Was {self.reloaded_from} · Choose this receiver on iPhone")
+        elif frozen:
+            self.welcome.guide.setStringValue_("Still connected. Unlock iPhone, or quit and reopen the app.")
         elif session.previous_end and not live:
             self.welcome.guide.setStringValue_("On your iPhone, select this receiver in Screen Mirroring")
         self.stop_button.setHidden_(False)
@@ -1113,10 +1136,11 @@ class Preview(F.NSObject):
                 status, title = "Control on", "Stop Control"
             elif self.device.ready():
                 title = "Disconnect Input"
-                hint = "Input ready. Start mirroring."
+                hint = "Input ready." if frozen else "Input ready. Start mirroring."
                 if live:
-                    status = "Live · Input ready"
-                    hint = "Rotate to portrait." if self.last[0] >= self.last[1] else "Input ready."
+                    wide = self.last[0] >= self.last[1]
+                    status = "Wide picture · Control paused" if wide else "Live · Input ready"
+                    hint = WIDE_HELP if wide else "Input ready."
             elif link:
                 title = "Stop Waiting"
                 status = self.device.status
@@ -1147,7 +1171,9 @@ class Preview(F.NSObject):
                     hint = "Another phone tried to reconnect. Still waiting.\n" + PAIRING_TIP
                 if live:
                     status = "Live · " + status
-        if session.previous_end and not live and not session.stopping:
+        if frozen:
+            status = "Connected · No new picture"
+        elif session.previous_end and not live and not session.stopping:
             status = "Ready to reconnect" if session.pin else "Restarting AirPlay…"
         if session.stopping:
             status = "Stopping…"
@@ -1221,29 +1247,26 @@ class Preview(F.NSObject):
             self.dashboard.chooser.sessions_changed()
 
     @objc.python_method
-    def clear_video(self):
-        # The next sender may be a different phone. Never carry an enabled
-        # route, an outstanding confirmation, or a gesture across streams.
-        screen, self.video_screen = self.video_screen, None
+    def clear_picture(self):
         self.canvas.setImage_(None)
         if self.dashboard:
             self.tile.canvas.setImage_(None)
         self.last = self.displayed = self.last_state = None
+
+    @objc.python_method
+    def clear_video(self):
+        # The next sender may be a different phone. Never carry an enabled
+        # route, an outstanding confirmation, or a gesture across streams.
+        screen, self.video_screen = self.video_screen, None
+        self.clear_picture()
         self.show_control_choice(None)
         self.dismiss_prompt()
         self.welcome.picker.reset()
-        if (screen.ended.is_set() and not self.session.stopping and self.controls
-                and self.device.ready() and self.phone.subscriber
-                and self.phone.subscriber == str(self.device.peer.identifier()) and not self.device.pending):
-            # Keep only an already verified, still subscribed peer. Input
-            # stays off until Enable Control is clicked for the new video.
-            self.controls.release()
-            self.controls = None
+        if screen.ended.is_set() and not self.session.stopping and self.pause_control():
+            # Input stays off until Enable Control is clicked for the new video.
             self.checked_direct = None
             if self.phone.slot:
                 self.pending_phone, self.phone = self.phone, Phone()
-            if self.dashboard and self.window.firstResponder() == self.tile.canvas:
-                self.window.makeFirstResponder_(None)
         else:
             self.disconnect()
             if screen.ended.is_set():
@@ -1266,7 +1289,11 @@ class Preview(F.NSObject):
         frame = screen.frame
         live = not s.stopping and frame is not None and screen.usable()
         if self.video_screen and (not live or self.video_screen is not screen):
-            self.clear_video()
+            if self.video_screen is not screen or s.stopping or screen.ended.is_set():
+                self.clear_video()
+            elif self.last:
+                # Same sender, no new picture. Keep Bluetooth. Control pauses below.
+                self.clear_picture()
         if live and self.displayed is not frame:
             self.video_screen = screen
             self.canvas.setImage_(image_for_frame(frame))
@@ -1308,7 +1335,8 @@ class Preview(F.NSObject):
             else:
                 self.message("Control unavailable. Check Bluetooth.")
         if self.controls and not self.controls.valid():
-            self.disconnect()
+            # Wide, resized or old video only pauses. A lost link disconnects.
+            self.pause_control()
         if self.controls and getattr(self.device, "typing_warning", False) is True:
             self.device.typing_warning = False
             self.message("Bluetooth busy. Check for missing text.")

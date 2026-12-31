@@ -508,7 +508,124 @@ class ExistingTests(unittest.TestCase):
         app.tick_(None)
         self.picture(app)
         self.assertIsNone(app.controls)
-        self.assertIsNone(app.device)
+        self.assertIs(app.device, self.device)
+        self.assertIsNotNone(app.enable_button)
+
+    def controlled_window(self):
+        from digitizer import TOUCH
+        from reports import KEYBOARD
+        app = self.waiting_window()
+        self.link.choose(self.phone)
+        self.link.centralManager_didConnectPeripheral_(self.cm, self.phone)
+        self.subscribe(KEYBOARD)
+        self.subscribe(TOUCH)
+        self.picture(app)
+        app.enable_button.performClick_(None)
+        self.assertTrue(app.controls.valid())
+        return app
+
+    def assert_paused(self, app, old):
+        """The exact Bluetooth link stays up and every input path is closed."""
+        send = self.pm.updateValue_forCharacteristic_onSubscribedCentrals_
+        self.assertIsNone(app.controls)
+        self.assertIsNone(app.enable_button)
+        self.assertIs(app.device, self.device)
+        self.assertTrue(self.device.ready())
+        self.assertFalse(self.device.pending)
+        self.cm.cancelPeripheralConnection_.assert_not_called()
+        self.pm.removeAllServices.assert_not_called()
+        send.reset_mock()
+        event = MagicMock()
+        event.modifierFlags.return_value = 0
+        app.canvas.touch(None, "down")
+        app.canvas.keyDown_(event)
+        app.home_(None)
+        old.key(0, "a")
+        old.shortcut("cmd+h")
+        old.contact("down", (200, 350), (400, 700))
+        self.device.peripheralManagerIsReadyToUpdateSubscribers_(self.pm)
+        send.assert_not_called()
+
+    def test_wide_picture_pauses_control_and_keeps_bluetooth(self):
+        from digitizer import EMPTY, finger
+        app = self.controlled_window()
+        send = self.pm.updateValue_forCharacteristic_onSubscribedCentrals_
+        old = app.controls
+        old.contact("down", (200, 350), (400, 700))
+        send.reset_mock()
+        self.picture(app, (640, 360))
+        # Only the finger already on the screen is lifted.
+        self.assertEqual([call.args[0] for call in send.call_args_list], [finger((5000, 5000), down=False), EMPTY])
+        self.assert_paused(app, old)
+        app.until = 0
+        app.tick_(None)
+        self.assertIn("Wide picture", app.status.stringValue())
+        self.assertIn("reopen the app", app.hint.stringValue())
+        self.assertFalse(app.hint.isHidden())
+        self.picture(app)
+        self.assertIsNone(app.controls)
+        old.contact("move", (200, 360), (400, 700))
+        send.assert_not_called()
+        app.enable_button.performClick_(None)
+        self.assertTrue(app.controls.valid())
+        send.assert_not_called()
+
+    def test_stalled_stream_is_not_reported_as_disconnected(self):
+        app = self.controlled_window()
+        # Left over from an earlier stream. The current one is still open.
+        app.session.previous_end = "AirPlay video connection closed"
+        old = app.controls
+        self.picture(app, (640, 360))
+        app.session.screen.updated -= 80
+        app.tick_(None)
+        self.assertNotIn("Ready to reconnect", app.status.stringValue())
+        self.assertIn("No new picture", app.status.stringValue())
+        self.assertIsNone(app.canvas.image())
+        self.assert_paused(app, old)
+        guide = app.welcome.guide
+        self.assertIn("Still connected", guide.stringValue())
+        self.assertLessEqual(guide.cell().cellSize().width, guide.frame().size.width)
+        self.picture(app)
+        self.assertIsNone(app.controls)
+        app.enable_button.performClick_(None)
+        self.assertTrue(app.controls.valid())
+
+    def test_stream_that_ends_after_a_stall_is_ready_to_reconnect(self):
+        from airplay import Screen
+        app = self.controlled_window()
+        app.session.screen.updated -= 80
+        app.tick_(None)
+        app.session.screen.close()
+        app.session.previous_end = "AirPlay video connection closed"
+        app.session.screen = Screen()
+        app.tick_(None)
+        self.assertIn("Ready to reconnect", app.status.stringValue())
+        self.picture(app)
+        self.assertIsNone(app.controls)
+        self.assertIsNotNone(app.enable_button)
+
+    def test_different_upright_size_needs_a_new_confirmation(self):
+        app = self.controlled_window()
+        old = app.controls
+        self.picture(app, (300, 480))
+        self.assertIsNone(app.controls)
+        self.assertIs(app.device, self.device)
+        old.key(0, "a")
+        self.pm.updateValue_forCharacteristic_onSubscribedCentrals_.assert_not_called()
+        app.enable_button.performClick_(None)
+        self.assertEqual(app.controls.size, (300, 480))
+
+    def test_input_queued_when_the_picture_turns_wide_is_discarded(self):
+        app = self.controlled_window()
+        send = self.pm.updateValue_forCharacteristic_onSubscribedCentrals_
+        send.return_value = False
+        app.controls.key(0, "a")
+        self.assertTrue(self.device.pending)
+        send.reset_mock()
+        self.picture(app, (640, 360))
+        self.assertFalse(self.device.pending)
+        self.device.peripheralManagerIsReadyToUpdateSubscribers_(self.pm)
+        send.assert_not_called()
 
     def test_stop_waiting_cancels_automatic_start(self):
         from digitizer import TOUCH
