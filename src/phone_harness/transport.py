@@ -29,12 +29,23 @@ nothing in common — so the shared layer is this vocabulary instead.
     input.scroll        x, y, dy, dx, steps         content-space deltas
     input.keys          combo
     input.text          s, delay, keystrokes
+    input.keyboard                      -> True
 
         input.text pastes by default, which is exact; keystrokes=True asks for
         real key events instead. The distinction is in the vocabulary because
         it changes what arrives: a keystroke path runs through the device's own
         autocorrect and keyboard layout, a paste does not. Backends without a
         shared clipboard may only support keystrokes.
+
+        input.keyboard takes no arguments. It shows the on-screen keyboard
+        when it is hidden and hides it when it is shown, with the press the
+        dashboard's Keyboard button sends (the HID Eject key). It is a blind
+        toggle. The phone does not say whether its keyboard is up, so each
+        call flips it, a second call puts it back, and a retried call flips
+        it again; read the screen to see which way it went. It does not
+        focus a text field. True means the key was pressed, never which way
+        the keyboard went. Unsupported where the harness has no such key:
+        only a cloud iPhone's host has one.
 
         duration and steps stay in the vocabulary rather than being hidden. On
         iOS a fast short drag is a momentum flick and a slow one barely
@@ -112,7 +123,7 @@ OP_NAMES = (
     "screen.capture", "screen.bounds", "screen.require",
     "screen.text", "screen.text_pixels",
     "input.tap", "input.press", "input.drag", "input.scroll",
-    "input.keys", "input.text",
+    "input.keys", "input.text", "input.keyboard",
     "nav.home", "nav.back", "nav.recents",
     "apps.launch", "apps.current", "apps.list",
     "device.wake",

@@ -290,6 +290,23 @@ def type_text(text, delay=0.03, keystrokes=False):
     return send("input.text", s=text, delay=delay, keystrokes=keystrokes)
 
 
+def toggle_keyboard():
+    """Show a cloud iPhone's on-screen keyboard if it is hidden, or hide it if
+    it is shown, as the dashboard's Keyboard button does. Some apps show
+    controls only while the keyboard is up.
+
+    A blind toggle: the phone does not say whether its keyboard is up, so
+    each call flips it, and a second call, or a retry, flips it back. Look
+    with screen() or screenshot() after each call, and before calling again
+    after an error, because the press may have landed. Returns True once the
+    key is pressed, whichever way the keyboard went. It does not focus a text
+    field; tap the field for that. Cloud iPhones only."""
+    if not phone.supports("input.keyboard"):
+        raise transport.Unsupported("cloud iPhones only: toggle_keyboard() needs a cloud iPhone whose host can "
+                                    "show and hide its on-screen keyboard")
+    return phone.send("input.keyboard")
+
+
 # --- gestures relative to the screen ----------------------------------------
 
 def _win():
