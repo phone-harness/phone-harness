@@ -610,6 +610,17 @@ def drag(x1, y1, x2, y2, duration=0.35, steps=14):
     _post_mouse(Quartz.kCGEventLeftMouseUp, x2, y2)
 
 
+def _slices(total, steps):
+    """`total` pixels as `steps` whole-pixel slices that add up to it exactly.
+
+    int(total / steps) per event dropped the remainder of every gesture
+    (-468 over 10 events scrolled -460), so a scroll_collect walk drifted by
+    a few rows a page, and a scroll shorter than `steps` pixels posted only
+    zeros. The running floor spreads the remainder instead."""
+    total = int(total)
+    return [total * (i + 1) // steps - total * i // steps for i in range(steps)]
+
+
 def scroll_wheel(dy, x, y, steps=6, dx=0):
     """Scroll-gesture at (x, y), vertical and/or horizontal.
 
@@ -621,10 +632,9 @@ def scroll_wheel(dy, x, y, steps=6, dx=0):
     require_window_at(x, y)
     _post_mouse(Quartz.kCGEventMouseMoved, x, y)
     time.sleep(0.1)
-    for _ in range(steps):
+    for sy, sx in zip(_slices(dy, steps), _slices(dx, steps)):
         ev = Quartz.CGEventCreateScrollWheelEvent(
-            None, Quartz.kCGScrollEventUnitPixel, 2,
-            int(dy / steps), int(dx / steps))
+            None, Quartz.kCGScrollEventUnitPixel, 2, sy, sx)
         Quartz.CGEventSetLocation(ev, Quartz.CGPointMake(x, y))
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
         time.sleep(0.03)

@@ -276,10 +276,9 @@ def scroll_wheel(dy, x, y, steps=6, dx=0):
     Quartz.CGEventPost(Quartz.kCGHIDEventTap, mv)
     time.sleep(0.05)
     try:
-        for _ in range(steps):
+        for sy, sx in zip(mirror._slices(dy, steps), mirror._slices(dx, steps)):
             ev = Quartz.CGEventCreateScrollWheelEvent(
-                None, Quartz.kCGScrollEventUnitPixel, 2,
-                int(dy / steps), int(dx / steps))
+                None, Quartz.kCGScrollEventUnitPixel, 2, sy, sx)
             Quartz.CGEventSetLocation(ev, Quartz.CGPointMake(x, y))
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
             time.sleep(0.03)
