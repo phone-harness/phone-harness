@@ -9,10 +9,12 @@ from Foundation import NSURL
 
 
 def image_size(path):
-    src = Quartz.CGImageSourceCreateWithURL(NSURL.fileURLWithPath_(path), None)
+    src = Quartz.CGImageSourceCreateWithURL(NSURL.fileURLWithPath_(str(path)), None)
     if src is None:
         raise RuntimeError(f"cannot read image {path}")
     props = Quartz.CGImageSourceCopyPropertiesAtIndex(src, 0, None)
+    if not props or "PixelWidth" not in props or "PixelHeight" not in props:
+        raise RuntimeError(f"cannot read image {path}")
     return int(props["PixelWidth"]), int(props["PixelHeight"])
 
 

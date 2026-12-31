@@ -18,7 +18,7 @@ live inside one backend each, behind the ops documented in transport.py, so
 `nav.home` and `screen.text` mean the same thing everywhere even though an
 iPhone answers them with a Cmd+1 keystroke and Vision OCR.
 """
-import hashlib, importlib.util, time
+import hashlib, importlib.util, os, struct, time
 from pathlib import Path
 
 from . import transport
@@ -105,14 +105,106 @@ def find_window():
     return send("screen.bounds")
 
 
+_PNG_SIG = b"\x89PNG\r\n\x1a\n"
+# JPEG Start-Of-Frame markers carrying (height, width): SOF0..SOF15 excluding
+# DHT (0xC4), JPG reserved (0xC8), and DAC (0xCC).
+_JPEG_SOF_MARKERS = frozenset({
+    0xC0, 0xC1, 0xC2, 0xC3,
+    0xC5, 0xC6, 0xC7,
+    0xC9, 0xCA, 0xCB,
+    0xCD, 0xCE, 0xCF,
+})
+_JPEG_STANDALONE_MARKERS = frozenset({
+    0x01, 0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8,
+})
+_JPEG_MAX_SEGMENTS = 4096
+_JPEG_MAX_FILL_BYTES = 256
+
+
+def _png_size(head):
+    if len(head) < 24 or not head.startswith(_PNG_SIG):
+        return None
+    ihdr_len, chunk_type, width, height = struct.unpack(">I4sII", head[8:24])
+    if chunk_type != b"IHDR" or ihdr_len != 13 or width == 0 or height == 0:
+        return None
+    return width, height
+
+
+def _jpeg_size(f):
+    f.seek(0, os.SEEK_END)
+    file_size = f.tell()
+    f.seek(2)
+    for _ in range(_JPEG_MAX_SEGMENTS):
+        b = f.read(1)
+        if b != b"\xff":
+            return None
+        for _ in range(_JPEG_MAX_FILL_BYTES):
+            b = f.read(1)
+            if b != b"\xff":
+                break
+        if not b or b == b"\xff":
+            return None
+        marker = b[0]
+        if marker in (0x00, 0xD9, 0xDA):  # stuffed zero, EOI, SOS
+            return None
+        if marker in _JPEG_STANDALONE_MARKERS:
+            continue
+        length_bytes = f.read(2)
+        if len(length_bytes) != 2:
+            return None
+        seg_len = struct.unpack(">H", length_bytes)[0]
+        if seg_len < 2:
+            return None
+        payload_len = seg_len - 2
+        next_pos = f.tell() + payload_len
+        if next_pos > file_size:
+            return None
+        if marker in _JPEG_SOF_MARKERS:
+            if payload_len < 5:
+                return None
+            sof = f.read(5)
+            if len(sof) != 5:
+                return None
+            height, width = struct.unpack(">HH", sof[1:5])
+            return (width, height) if width > 0 and height > 0 else None
+        f.seek(next_pos)
+    return None
+
+
+def _image_size(path):
+    """Return (width, height) in pixels for a captured image without requiring
+    macOS Apple frameworks."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(24)
+            if head.startswith(_PNG_SIG):
+                size = _png_size(head)
+                if size is None:
+                    raise RuntimeError(f"cannot read image {path}")
+                return size
+            if head.startswith(b"\xff\xd8"):
+                size = _jpeg_size(f)
+                if size is None:
+                    raise RuntimeError(f"cannot read image {path}")
+                return size
+    except OSError:
+        raise RuntimeError(f"cannot read image {path}") from None
+    if not head:
+        raise RuntimeError(f"cannot read image {path}")
+    try:
+        from . import ocr as _vision
+    except ImportError:
+        raise RuntimeError(f"cannot read image {path}") from None
+    return _vision.image_size(str(path))
+
+
 def screen_info():
     """{window, frontmost, img_px} — bounds, focus state, capture size.
 
     On iPhone Mirroring this still works when the session is blocked, as
     long as the mirroring window exists."""
-    from . import ocr as _vision
     path, win = send("screen.capture")
-    w, h = _vision.image_size(path)
+    w, h = _image_size(path)
     return {"window": win, "frontmost": bool(send("focus.probe")[0]),
             "img_px": [w, h]}
 
