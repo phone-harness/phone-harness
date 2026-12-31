@@ -130,7 +130,10 @@ class Scroll(unittest.TestCase):
         phone._input_scroll(360, 640, dy=-768, dx=0, steps=10)
         (cmd,) = phone.sent
         self.assertTrue(cmd.startswith("input motionevent DOWN 360 1024"), cmd)
-        self.assertIn("sleep 0.2 && input motionevent UP 360 256", cmd)
+        # The pause is only seen if an event reports it: a MOVE to the same spot.
+        self.assertTrue(cmd.endswith("input motionevent MOVE 360 256 && sleep 0.2 && "
+                                     "input motionevent MOVE 360 256 && "
+                                     "input motionevent UP 360 256"), cmd)
         self.assertNotIn("input swipe", cmd)
 
     def test_it_goes_sideways_and_stays_on_the_glass(self):

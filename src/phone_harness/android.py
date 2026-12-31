@@ -460,7 +460,9 @@ class Android(Backend):
         It must not fling. `input swipe` lifts the finger while it is still
         moving, so the list coasts on by a quarter of the distance and a walk
         skips rows without any error. So: touch down, move in steps, hold
-        still, then lift. The gesture is centred on (x, y) and kept on the
+        still, move to the same spot, then lift. Without that last move the
+        app gets no event for the pause and flings as if the finger never
+        stopped. The gesture is centred on (x, y) and kept on the
         glass, since a drag that starts at the centre and runs off the edge
         is cut short."""
         self._gate()
@@ -477,7 +479,8 @@ class Android(Backend):
                 for i in range(1, n + 1))
             try:
                 self._sh(f"input motionevent DOWN {int(x1)} {int(y1)} && {moves} && "
-                         f"sleep 0.2 && input motionevent UP {int(x2)} {int(y2)}")
+                         f"sleep 0.2 && input motionevent MOVE {int(x2)} {int(y2)} && "
+                         f"input motionevent UP {int(x2)} {int(y2)}")
                 self._motionevents = True
                 return
             except RuntimeError:
