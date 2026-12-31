@@ -1,0 +1,27 @@
+{
+  "name": "phone-harness",
+  "description": "Agent skills marketplace for phone-harness",
+  "owner": {
+    "name": "phone-harness",
+    "url": "https://github.com/phone-harness"
+  },
+  "plugins": [
+    {
+      "name": "phone-harness",
+      "displayName": "Phone Harness",
+      "source": "./plugins/phone-harness",
+      "description": "Control a real iPhone or Android from Claude Code, Codex, or any agent: tap, type, swipe, and read the screen with no jailbreak.",
+      "category": "productivity",
+      "keywords": [
+        "phone",
+        "iphone",
+        "android",
+        "adb",
+        "automation",
+        "agent",
+        "mobile",
+        "cloud-phone"
+      ]
+    }
+  ]
+}
