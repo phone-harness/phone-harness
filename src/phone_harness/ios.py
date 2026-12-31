@@ -208,7 +208,7 @@ class IPhone(Backend):
             # window says "Connecting to", or it is still the blank window
             # launch draws before any label. A finished interstitial (text
             # or a button, and not Connecting) raises below instead.
-            if pressed or not self._finished_interstitial():
+            if pressed is not None or not self._finished_interstitial():
                 state = self._wait_connected(_CONNECT_WAIT)
         if state == "ready":
             return self.mirror.find_window()
@@ -302,8 +302,8 @@ class IPhone(Backend):
                 "the phone in the app (it has to be nearby, locked, and "
                 "signed in to the same Apple Account), then retry.")
         said = (self._session_detail() or "an interstitial with no text").strip()
-        did = (f"I pressed {pressed} and it came back with"
-               if pressed else "It says")
+        did = (f"I pressed {pressed or 'the button'} and it came back with"
+               if pressed is not None else "It says")
         # The quote often already ends with a period ("...to connect.").
         # Adding another one produced "connect.. This needs you".
         stop = "" if said.endswith((".", "!", "?")) else "."
