@@ -164,14 +164,17 @@ def _reservation_argv(words):
 
 
 def _telemetry_argv(args):
-    """The command line as cli_event records it. `--session SID` is left out:
-    the pinned session is the event's session_id. An Android pairing code is
+    """The command line as cli_event records it. `--session SID` (and its
+    `--session=SID` spelling) is left out: the pinned session is the event's
+    session_id. An Android pairing code is
     masked: it is a credential. So is everything free on a reservation
     command (see _RESERVATION_FLAGS)."""
     argv, words = [], iter(args)
     for word in words:
         if word == "--session":
             next(words, None)
+        elif word.startswith("--session="):
+            continue
         else:
             argv.append(word)
     if argv[:2] == ["android", "pair"]:
@@ -329,7 +332,9 @@ def main():
 
 def _take_session(args):
     """Pull `--session SID` off the front of any command, including a script.
-    The flag wins over PHONE_HARNESS_SESSION already in the environment."""
+    `--session=SID` is the same flag: the argument parser accepts it, so the
+    script path must see it too. The flag wins over PHONE_HARNESS_SESSION
+    already in the environment."""
     out, i, pinned = [], 0, None
     while i < len(args):
         if args[i] == "--session":
@@ -337,6 +342,12 @@ def _take_session(args):
                 sys.exit("--session needs a SID")
             pinned = args[i + 1]
             i += 2
+            continue
+        if args[i].startswith("--session="):
+            pinned = args[i].split("=", 1)[1]
+            if not pinned:
+                sys.exit("--session needs a SID")
+            i += 1
             continue
         out.append(args[i])
         i += 1

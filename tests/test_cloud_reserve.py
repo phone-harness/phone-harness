@@ -1033,6 +1033,9 @@ class Telemetry(unittest.TestCase):
                          ["cloud", "reservations", "cancel", "<redacted>", "--yes"])
         self.assertEqual(run._telemetry_argv(["--session", "s1", "cloud", "reservations", "rsv_0000"]),
                          ["cloud", "reservations", "<redacted>"])
+        # The same flag written with an equals sign is still the session id.
+        self.assertEqual(run._telemetry_argv(["--session=s1", "cloud", "reservations", "rsv_0000"]),
+                         ["cloud", "reservations", "<redacted>"])
         self.assertEqual(run._telemetry_argv(["cloud", "reserve", "--type=iphone_esim", "--qty=2", "-secret", "x=y"]),
                          ["cloud", "reserve", "--type=iphone_esim", "--qty=2", "<redacted>", "<redacted>"])
         # A type these commands do not take is not one of their fixed words.

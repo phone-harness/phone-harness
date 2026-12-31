@@ -533,6 +533,32 @@ class DoctorSuggestsCloud(unittest.TestCase):
         self.assertNotIn("cloud login", out.getvalue())
 
 
+class SessionFlag(unittest.TestCase):
+    """`--session SID` and `--session=SID` are the same flag."""
+
+    def test_the_equals_form_is_taken_off_the_command_line(self):
+        from phone_harness import run as run_module
+        with mock.patch.dict(os.environ):
+            os.environ.pop("PHONE_HARNESS_SESSION", None)
+            self.assertEqual(run_module._take_session(["--session=abc", "cloud", "ls"]),
+                             ["cloud", "ls"])
+            self.assertEqual(os.environ["PHONE_HARNESS_SESSION"], "abc")
+
+    def test_the_equals_form_needs_a_sid(self):
+        from phone_harness import run as run_module
+        with self.assertRaises(SystemExit):
+            run_module._take_session(["--session="])
+
+    def test_a_pinned_script_gets_past_the_usage_in_either_spelling(self):
+        # No cloud sign-in here, so the script stops at the connection. What
+        # this pins down is that the = spelling is not answered with usage.
+        equals = _run("--session=abc", stdin="print('hi')")
+        space = _run("--session", "abc", stdin="print('hi')")
+        self.assertNotIn("Usage:", equals.stdout)
+        self.assertEqual(equals.returncode, space.returncode)
+        self.assertEqual(equals.stdout, space.stdout)
+
+
 class DoctorNamesTheHostApp(unittest.TestCase):
     def test_outermost_app_is_named(self):
         from phone_harness import admin
