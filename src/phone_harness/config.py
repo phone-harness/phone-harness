@@ -240,7 +240,7 @@ def set(key, value):
     if isinstance(value, str):
         if isinstance(built_in, bool):
             value = _coerce(value, built_in)
-        else:
+        elif not isinstance(built_in, str):
             try:
                 parsed = json.loads(value)
                 if isinstance(parsed, (bool, int, float)) or parsed is None:
