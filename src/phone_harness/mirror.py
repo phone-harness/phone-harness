@@ -5,7 +5,7 @@ All public coordinates are global screen points — the same space
 macOS accessibility sees nothing inside it, so input is synthesized at the
 HID level and the window must be frontmost or events are swallowed.
 """
-import subprocess, tempfile, time
+import os, subprocess, tempfile, time
 from contextlib import contextmanager
 
 import ApplicationServices as _AS
@@ -738,6 +738,15 @@ def _keycode_for(ch):
     return code, shifted
 
 
+def _pb_env():
+    """pbcopy and pbpaste encode text in the locale's charset. An agent app or
+    a launchd job often runs with no LANG at all, which means MacRoman there:
+    "café" landed on the clipboard as "caf√©", the round-trip check below
+    still passed because pbpaste decodes it the same way, and the phone got
+    the mojibake. The text is sent as UTF-8, so the tools are told so."""
+    return {**os.environ, "LC_ALL": "en_US.UTF-8"}
+
+
 def paste_with(press_fn, text):
     """Put text on the Mac clipboard and paste it into the phone.
 
@@ -756,16 +765,17 @@ def paste_with(press_fn, text):
     after a generous settle anyway (ios.paste_settle seconds).
     """
     from . import config
-    prior = subprocess.run(["pbpaste"], capture_output=True).stdout
-    subprocess.run(["pbcopy"], input=text.encode())
+    env = _pb_env()
+    prior = subprocess.run(["pbpaste"], capture_output=True, env=env).stdout
+    subprocess.run(["pbcopy"], input=text.encode(), env=env)
     # Fail here rather than pasting stale clipboard contents into the phone.
-    if subprocess.run(["pbpaste"], capture_output=True).stdout != text.encode():
+    if subprocess.run(["pbpaste"], capture_output=True, env=env).stdout != text.encode():
         raise RuntimeError("clipboard did not take the text; cannot paste")
     time.sleep(0.15)   # the Mac clipboard has to reach the phone
     press_fn("cmd+v")
     if config.get("ios.restore_clipboard"):
         time.sleep(float(config.get("ios.paste_settle")))
-        subprocess.run(["pbcopy"], input=prior)
+        subprocess.run(["pbcopy"], input=prior, env=env)
 
 
 def _type_keystrokes(text, delay=0.03):
