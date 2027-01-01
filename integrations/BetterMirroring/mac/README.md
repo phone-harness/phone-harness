@@ -99,6 +99,7 @@ new click. Changing tabs or ending the stream cancels recovery.
 | You stopped the receiver or closed its tab | Click **+ → Saved on this Mac → Reconnect** and choose the new receiver on the iPhone. |
 | Video works but control is off | If needed, select the phone in **Paired Devices…**. Check the receiver on that iPhone and click **Enable Control**. |
 | Bluetooth says **Connected** but the tab is waiting for input | Click **Reconnect Control** once. Keep the phone awake. macOS may keep a Bluetooth link open without keyboard or touch. Open **ⓘ** for details. |
+| Control is on but taps have no effect | Check that the iPhone is awake, upright and showing the same screen, with Zoom on at 1×. For a selected Bluetooth connection, use **ⓘ → Reconnect Control** to request fresh input subscriptions. This ends agent access. iOS doesn’t confirm individual taps. |
 | **ⓘ** offers **Reconnect from iPhone** | This makes the Mac discoverable for up to 45 seconds. On the saved phone, open **AssistiveTouch → Devices → Bluetooth Devices** and tap the Mac if disconnected. Cancel new pairing prompts. If two entries say **Connected**, leave both alone. The tab keeps listening for that phone until you click **Stop Waiting**. |
 | The phone was manually disconnected | Reconnect the Mac in **AssistiveTouch → Devices → Bluetooth Devices** on the iPhone. |
 | The phone says **In use** | Stop control in the indicated tab first. |

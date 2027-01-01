@@ -837,6 +837,60 @@ class PickerTests(unittest.TestCase):
         self.assertIsNone(self.app.device)
         self.assertIsNone(self.app.controls)
 
+    def test_connected_repair_requires_fresh_subscriptions_and_revokes_access(self):
+        import AppKit as a
+        from digitizer import TOUCH
+        from reports import KEYBOARD
+        pm = self.subscribe_and_mirror("Studio iPhone")
+        self.app.enable_button.performClick_(None)
+        device = self.app.device
+        grant = self.app.agent = MagicMock()
+        grant.task.done.return_value = False
+        with patch.object(self.app, "prompt") as prompt:
+            self.app.details_(None)
+            sheet, choose = prompt.call_args.args
+            self.assertEqual(sheet.buttons()[2].title(), "Reconnect Control")
+            choose(a.NSAlertThirdButtonReturn)
+        grant.close.assert_called_once()
+        self.assertIsNone(self.app.controls)
+        self.assertIsNone(self.app.agent)
+        self.manager.cancelPeripheralConnection_.assert_called_once_with(self.phone)
+        # Simulate macOS returning the old, unchanged list after cancellation.
+        for kind in (TOUCH, KEYBOARD):
+            device.inputs[kind] = MagicMock()
+            device.inputs[kind].subscribedCentrals.return_value = [self.phone]
+        self.finish_release(device.link)
+        self.assertIsNone(self.app.enable_button)
+        self.assertFalse(device.ready())
+        self.assertEqual(device.stale_kinds, {KEYBOARD, TOUCH})
+        subscribe = device.peripheralManager_central_didSubscribeToCharacteristic_
+        subscribe(pm, self.peer("Studio iPhone", "wrong"), device.inputs[TOUCH])
+        self.assertIn(TOUCH, device.stale_kinds)
+        subscribe(pm, self.phone, device.inputs[KEYBOARD])
+        self.app.tick_(None)
+        self.assertIsNone(self.app.enable_button)
+        subscribe(pm, self.phone, device.inputs[TOUCH])
+        self.app.tick_(None)
+        self.assertIsNone(self.app.retry)
+        self.assertEqual(self.app.enable_button.title(), "Enable Control")
+        self.assertIsNone(self.app.controls)
+        self.assertIsNone(self.app.agent)
+        pm.updateValue_forCharacteristic_onSubscribedCentrals_.assert_not_called()
+
+    def test_old_connected_repair_sheet_cannot_restart_a_new_stream(self):
+        import AppKit as a
+        self.subscribe_and_mirror("Studio iPhone")
+        self.app.enable_button.performClick_(None)
+        with patch.object(self.app, "prompt") as prompt:
+            self.app.details_(None)
+            _, choose = prompt.call_args.args
+            self.app.session.receiver.video_name = "Different phone"
+            with patch("preview.A.NSAlert"):
+                choose(a.NSAlertThirdButtonReturn)
+        self.assertIsNone(self.app.retry)
+        self.assertIsNone(self.app.controls)
+        self.manager.connectPeripheral_options_.assert_called_once_with(self.phone, None)
+
     def test_explicit_agent_grant_only_after_control_and_revoked_on_disconnect(self):
         import AppKit as a
         pm = self.subscribe_and_mirror("Studio iPhone")

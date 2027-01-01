@@ -78,6 +78,7 @@ class Peripheral(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDel
         self.status = "Starting Bluetooth…"
         self.peer = None
         self.kinds = set()
+        self.stale_kinds = set()
         self.pending = deque()
         self.skip_key = self.typing_warning = False
         self.sent = {KEYBOARD: 0, TOUCH: 0}
@@ -134,12 +135,16 @@ class Peripheral(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDel
         self.reconcile(time.monotonic())
 
     @objc.python_method
-    def reconnect(self):
+    def reconnect(self, *, refresh=False):
         # Keep the published keyboard and touch characteristics stable,
         # including any other phone's active route on the same publisher.
-        if (not self.link or not self.published or self.ready() or self.listening_saved
+        if (not self.link or not self.published or (self.ready() and not refresh) or self.listening_saved
                 or not self.link.begin_reconnect()):
             return False
+        if refresh:
+            # The user reported unresponsive input despite existing subscriptions.
+            # Do not declare success by polling those same two subscriptions.
+            self.stale_kinds = {KEYBOARD, TOUCH}
         self.peer = None
         self.kinds.clear()
         self.pending.clear()
@@ -193,10 +198,12 @@ class Peripheral(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDel
             for central in char.subscribedCentrals() or ():
                 if central.identifier() == key:
                     present.add(kind)
-                    self.subscribe(self.manager, central, char)
+                    if kind not in self.stale_kinds:
+                        self.subscribe(self.manager, central, char)
                     if not self.manager:
                         return
-        if {KEYBOARD, TOUCH} <= present:
+        self.stale_kinds.intersection_update(present)
+        if not self.stale_kinds and {KEYBOARD, TOUCH} <= present:
             # Both encrypted input endpoints currently list this exact
             # subscriber. The separate outbound BLE callback can arrive late.
             self.link.input_attached = True
@@ -394,6 +401,10 @@ class Peripheral(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDel
                 route.stop("Multiple new devices subscribed. Pair one phone at a time.")
                 return
             self.routes[key] = route
+        if (route.stale_kinds and route.link and route.link.requested and route.link.accepts(central)):
+            # A fresh callback can precede the outbound connection callback.
+            # reconcile() checks the actual subscriber list once connected.
+            route.stale_kinds.difference_update(k for k, c in route.inputs.items() if c == char)
         route.subscribe(manager, central, char)
 
     @objc.python_method
@@ -424,6 +435,9 @@ class Peripheral(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDel
 
     def peripheralManager_central_didUnsubscribeFromCharacteristic_(self, manager, central, char):
         route = self if self.routes is None else self.routes.get(central.identifier())
+        if (route and manager == route.manager and route.stale_kinds
+                and route.link and route.link.accepts(central)):
+            route.stale_kinds.difference_update(k for k, c in route.inputs.items() if c == char)
         if route and manager == route.manager and route.peer and route.peer.identifier() == central.identifier():
             if route.retrying:
                 # A partial subscription can disappear between attempts.

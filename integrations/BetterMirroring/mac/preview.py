@@ -1178,11 +1178,26 @@ class Preview(F.NSObject):
                 link, key, profile.slot, profile.subscriber)
 
     @objc.python_method
-    def reconnect_input(self, device, link):
-        if self.retry or self.device is not device or device.link is not link or not self.stalled:
+    def reconnect_input(self, device, link, *, refresh=False):
+        if self.retry or self.device is not device or device.link is not link:
+            return
+        if refresh:
+            # An explicit repair of an apparently connected phone. Revoke
+            # control before releasing Bluetooth, just as on a real drop.
+            if (not self.controls or not self.controls.valid() or not self.verified
+                    or not self.verified.matches(self) or not link.target
+                    or self.verified.key != str(link.target.identifier()) or self.name_conflict()
+                    or (self.dashboard and not self.dashboard.showing(self))):
+                return
+            self.revoke_agent()
+            self.controls.release()
+            self.controls = None
+        elif not self.stalled:
             return
         context = self.reconnect_identity(link)
-        if not context or not device.reconnect():
+        if not context or not device.reconnect(refresh=refresh):
+            if refresh:
+                self.control_dropped()
             return
         self.retry = ControlRetry(context)
         device.retrying = True
@@ -1346,8 +1361,19 @@ class Preview(F.NSObject):
                            "Share the code only with a trusted local agent. Reconnecting turns access off.")
             alert.addButtonWithTitle_("OK")
             alert.addButtonWithTitle_("Stop Agent" if grant else "Allow Agent")
+            repair = bool(self.verified and link and link.target and link.requested)
+            if repair:
+                detail += ("\n\nTaps not working? Unlock the iPhone and check Zoom is on at 1×. "
+                           "Reconnect Control pauses input, ends agent access and requests fresh "
+                           "keyboard and touch subscriptions. Video stays on.")
+                alert.addButtonWithTitle_("Reconnect Control")
 
             def authorize(result):
+                if result == A.NSAlertThirdButtonReturn and repair:
+                    if self.controls is controls and self.agent is grant and self.phone.subscriber == key:
+                        self.reconnect_input(device, link, refresh=True)
+                        self.tick_(None)
+                    return
                 if result != A.NSAlertSecondButtonReturn or self.agent is not grant:
                     return
                 if grant:
