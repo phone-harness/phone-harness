@@ -37,13 +37,18 @@ class Downloads(unittest.TestCase):
         mac = (root / "onboarding.md").read_text(encoding="utf-8")
         install = (root / "install.md").read_text(encoding="utf-8")
         older_cli = install.split("### Older CLI", 1)[1].split("\n## ", 1)[0]
+        # The pinned Mac source launcher predates tab-specific agent grants.
+        self.assertNotIn("BetterMirroring-macOS.command", mac)
+        self.assertIn("(setup/ios.md#bettermirroring)", mac)
+        for backend in ("apple", "bettermirroring"):
+            self.assertIn(f"PHONE_HARNESS_IOS_BACKEND={backend}", mac)
         for script in SCRIPTS:
+            if script.endswith(".command"):
+                continue
             with self.subTest(script=script):
-                on_mac = script.endswith(".command")
-                guide = mac if on_mac else older_cli
                 package = (DOWNLOADS / script).with_suffix(".zip")
-                self.assertIn(f"({package.relative_to(root).as_posix()}?raw=1)", guide)
-                self.assertIn(script if on_mac else f"{script} --prepare", guide)
+                self.assertIn(f"({package.relative_to(root).as_posix()}?raw=1)", older_cli)
+                self.assertIn(f"{script} --prepare", older_cli)
 
     def test_downloads_are_current_and_use_one_source_revision(self):
         readme = (BM / "README.md").read_text(encoding="utf-8")

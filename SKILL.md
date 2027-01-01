@@ -30,13 +30,18 @@ On Windows and Linux, ask before downloading BetterMirroring dependencies,
 running iPhone diagnostics or starting a receiver. Even the first check
 can trigger a download. Follow **Windows and Linux iPhone** below.
 
-On Mac, offer the optional BetterMirroring app once for manual use if
-absent. Ask before downloading or installing it. If declined or installation
-fails, continue with Apple. Agent control on Mac still uses Apple's iPhone Mirroring.
+For a personal iPhone on Mac, ask "Which connection do you want to use,
+iPhone Mirroring or BetterMirroring?" Neither is the default. Give both
+equal weight and wait for the user's choice before diagnostics. Respect an
+explicit prior choice. Never switch on failure. Ask before installing or
+restarting anything. Use `PHONE_HARNESS_IOS_BACKEND=apple` for iPhone
+Mirroring or `PHONE_HARNESS_IOS_BACKEND=bettermirroring` for BetterMirroring.
+Save `ios.backend` only if requested.
 
 | Mode | Needs |
 | --- | --- |
-| Personal iPhone on Mac | macOS 15+, iPhone Mirroring paired to an iOS 18+ iPhone, Accessibility + Screen Recording for the app that runs Python |
+| Mac with iPhone Mirroring | macOS 15+, paired iOS 18+ iPhone, Accessibility + Screen Recording for the app that runs Python |
+| Mac with BetterMirroring | AirPlay, Bluetooth, Accessibility Zoom at 1x and a tab with Allow Agent |
 | Personal iPhone on Windows (experimental) | Windows OCR, Bluetooth LE peripheral support, Screen Mirroring on trusted Wi-Fi and Accessibility Zoom on at 1x |
 | Personal iPhone on Linux (experimental) | BlueZ LE peripheral support, English OCR, Screen Mirroring on trusted Wi-Fi and Accessibility Zoom on at 1x |
 | Android on the desk | macOS, Linux or Windows; adb; USB debugging (or Wireless debugging, Android 11+) |
@@ -108,6 +113,7 @@ fails, continue with Apple. Agent control on Mac still uses Apple's iPhone Mirro
 | **Cloud iPhone** - a second iPhone hosted by Phone Harness Cloud, not the one in the user's pocket; an iOS entry in the account catalog | `phone-harness cloud start` with its id, label, or `ios` when that is the only one | server-side OCR (`source: "pixels"`), from any OS | ops over HTTPS | Working method, then **Cloud iPhone** |
 | **Android on the desk** - USB or paired Wi-Fi | the harness finds it | accessibility tree (exact), Vision OCR fallback on a Mac | adb `input` | Working method, then **Android** |
 | **Personal iPhone** - the user's own phone, through the Mac's iPhone Mirroring window | the harness opens Mirroring and presses Connect; the user locks the phone | screenshots + Vision OCR | HID-level CGEvents into the window | Working method, then **iPhone** |
+| **Personal iPhone** - BetterMirroring on Mac | the user verifies the phone and allows the agent in its tab | mirrored frames + Vision OCR | Bluetooth keyboard and touch | **Mac BetterMirroring**, then Working method |
 | **Personal iPhone on Windows or Linux** | BetterMirroring with the phone unlocked | mirrored frames + local OCR | Bluetooth keyboard and touch | **Windows and Linux iPhone**, then Working method |
 
 **"My phone" means the personal one.** The personal iPhone and the cloud
@@ -209,7 +215,7 @@ PY
   password or a 2FA code; on a cloud phone, hand the controls over instead
   (`phone-harness cloud open`, below).
 - **The harness reconnects what it can; the rest is the user's.** On a
-  personal iPhone on Mac, start day-to-day tasks with `ensure_device()`.
+  personal iPhone using Apple iPhone Mirroring, start day-to-day tasks with `ensure_device()`.
   It opens iPhone Mirroring if closed, presses Connect once and brings
   the window to the front so the user can watch. Pairing, unlocking, tapping Allow,
   locking an iPhone that says "iPhone in Use" or "Timed Out", approving a
@@ -747,6 +753,27 @@ PY
   be reached, the error says the primary is unreachable. Do not expect the
   harness to connect some other paired or mDNS phone instead. When no
   primary is configured, a USB phone that is plugged in is still used.
+
+## Mac BetterMirroring
+
+Use only when chosen. Check `phone-harness --help` for `ios.backend` first.
+The released 0.3.4 CLI and Mac app lack this route. Stop if the matching
+CLI or app is unavailable. Never open another mirroring app as a fallback.
+
+1. Have the user mirror the unlocked, upright iPhone to the named tab on
+   trusted Wi-Fi. Select its saved Bluetooth ID in Paired Devices. For a new
+   phone use Pair for Control and AssistiveTouch > Devices > Bluetooth Devices.
+   Confirm only matching codes. Leave Accessibility Zoom on at 1x.
+2. The user checks the receiver on that same iPhone, clicks Enable Control,
+   then Connection details > Allow Agent. Programs under the same Mac account
+   can view and control this phone for up to ten minutes. Use only the code
+   the user provides for that tab. Never discover or persist grant codes.
+3. Set `PHONE_HARNESS_PLATFORM=ios`, `PHONE_HARNESS_IOS_BACKEND=bettermirroring`
+   and `PHONE_HARNESS_BETTERMIRRORING_SESSION` to the tab's 12-character agent
+   code for each command. Omit cloud session selectors. Run `phone-harness doctor ios`
+   and the read-only proof above. Use portrait image pixels and US keyboard
+   characters. Stop on a disconnect, tab change, stale image or expiry.
+   The user can revoke access under Connection details > Stop Agent.
 
 ## Windows and Linux iPhone
 

@@ -2,7 +2,7 @@
 
 For first-time setup, follow [onboarding.md](onboarding.md).
 Day-to-day usage is `phone-harness skill`. It works with an **iPhone**
-through iPhone Mirroring on Mac or BetterMirroring on Windows or Linux, an **Android** over adb (USB or
+through iPhone Mirroring on Mac or BetterMirroring on Mac, Windows or Linux, an **Android** over adb (USB or
 Wi‑Fi), or a phone from Phone Harness Cloud — an Android over adb, or an
 iPhone the helpers drive over HTTPS (`phone-harness cloud start` with that
 phone's name from `cloud ls`). Same helpers either way; you choose a
@@ -14,7 +14,7 @@ the helper names and signatures are in the skill (`SKILL.md`, printed by
 
 | Mode | Needs | Detail |
 | --- | --- | --- |
-| Personal iPhone on Mac | macOS 15+, paired iPhone Mirroring (iOS 18+), Accessibility + Screen Recording for the app that runs Python | [setup/ios.md](setup/ios.md) |
+| Personal iPhone on Mac | iPhone Mirroring with macOS 15+, iOS 18+, Accessibility and Screen Recording, or BetterMirroring with AirPlay, Bluetooth and Zoom at 1× | [setup/ios.md](setup/ios.md) |
 | Personal iPhone on Windows (experimental) | Bluetooth LE peripheral support, Windows OCR, Screen Mirroring, Accessibility Zoom on at 1× | [Windows setup](integrations/BetterMirroring/windows/README.md#connect-for-cli-use) |
 | Personal iPhone on Linux (experimental) | BlueZ LE peripheral support, local English OCR, Screen Mirroring, Accessibility Zoom at 1× | [Linux setup](integrations/BetterMirroring/linux/README.md#cli-access) |
 | Android on the desk | macOS, Linux or Windows; adb; USB or Wireless debugging | [setup/android.md](setup/android.md) |
@@ -166,9 +166,9 @@ see and control the phone for up to ten minutes. If declined, stop.
    cancellation or failure, stop only the receiver you started. Use Ctrl+C
    or have the user stop Screen Mirroring.
 
-**Mac** — For agent control, follow [Apple’s iPhone Mirroring setup](setup/ios.md#mac)
-and check `phone-harness doctor ios`. Offer the [BetterMirroring installer](integrations/BetterMirroring/README.md#downloads)
-only as an optional app for manual control. Ask before downloading it.
+**Mac** — Ask the user to choose **iPhone Mirroring** or **BetterMirroring**.
+Follow the [Mac instructions](setup/ios.md#mac) for their choice.
+Wait for consent before downloads and stop if the chosen route is unavailable.
 
 ### Older CLI
 
@@ -240,10 +240,10 @@ steps first. With the selected CLI, run `phone-harness doctor ios` or
 - **No Ready or lost connection** — Stop input. Check live video and
   Bluetooth keyboard and touch on the same unlocked, upright iPhone with
   Zoom at 1×. Wait for the user to reconnect and verify again.
-- **Mac iPhone — capture is blank/black**: Screen Recording granted but the
+- **Apple iPhone Mirroring — capture is blank/black**: Screen Recording granted but the
   app that runs your commands wasn't restarted; or Mirroring shows an interstitial (iPhone in Use /
   Connect / Mac Locked) — clear it on the Mac, lock the iPhone if it says in use.
-- **Mac iPhone — taps do nothing**: Accessibility missing, or another window stole
+- **Apple iPhone Mirroring — taps do nothing**: Accessibility missing, or another window stole
   focus (helpers re-activate the window; check for a macOS prompt).
 - **Mac iPhone — `--doctor` says pyobjc missing on an install that works**: it is
   running a different Python than the one that has pyobjc. Re-run the Fast

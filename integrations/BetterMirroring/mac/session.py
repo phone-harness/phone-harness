@@ -114,6 +114,7 @@ class Controls:
         self.screen = screen
         self.size = size
         self.point = None
+        self.agent_busy = False
 
     def valid(self):
         frame = self.screen.frame
@@ -121,18 +122,18 @@ class Controls:
                 and self.size == (frame.width, frame.height) and frame.width < frame.height)
 
     def key(self, code, text):
-        if self.valid():
+        if not self.agent_busy and self.valid():
             report = key_report(SPECIAL_KEYS.get(code, text))
             self.device.send(KEYBOARD, report)
             self.device.send(KEYBOARD, IDLE)
 
     def shortcut(self, combo):
-        if self.valid():
+        if not self.agent_busy and self.valid():
             for packet in keys(combo):
                 self.device.send(KEYBOARD, packet)
 
     def contact(self, phase, point, view):
-        if not self.valid():
+        if self.agent_busy or not self.valid():
             self.release()
             return
         if phase == "down":

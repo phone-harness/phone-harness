@@ -9,6 +9,10 @@ from Foundation import NSObject, NSUUID
 # Current Time, Battery and Device Information. These are discovery filters,
 # not proof that a returned peer is an iPhone or on a particular account.
 SERVICES = ("1805", "180F", "180A")
+# An app disconnect can precede the system disconnect by several seconds.
+# A phone can reconnect to macOS very quickly after leaving that list.
+RELEASE_POLL = .05
+RELEASE_LIMIT = 7
 
 
 def paired_devices():
@@ -36,7 +40,12 @@ class ExistingLink(NSObject, protocols=[objc.protocolNamed("CBCentralManagerDele
     manager = target = failure = None
     saved_key = ""
     attached = requested = input_attached = False
-    scanning = nearby = False
+    reconnecting = False
+    resume_at = None
+    shared_link = False
+    retryable = False
+    peer_missing = False
+    scanning = nearby = saved_only = False
     query = None
     candidates = ()
     note = "Publishing keyboard and touch…"
@@ -52,9 +61,13 @@ class ExistingLink(NSObject, protocols=[objc.protocolNamed("CBCentralManagerDele
         return self.permission_pending
 
     @objc.python_method
-    def start(self):
+    def start(self, *, saved_only=False):
+        self.saved_only = saved_only
         self.target = None
-        self.attached = False
+        self.attached = self.requested = self.input_attached = self.reconnecting = False
+        self.resume_at = None
+        self.shared_link = False
+        self.retryable = self.peer_missing = False
         self.candidates = []
         self.failure = None
         self.seen = {}
@@ -76,10 +89,12 @@ class ExistingLink(NSObject, protocols=[objc.protocolNamed("CBCentralManagerDele
     @objc.python_method
     def saved_peer(self, key):
         """A known identifier can be offered for selection, even while offline."""
+        self.peer_missing = False
         identifier = NSUUID.alloc().initWithUUIDString_(key)
         if not identifier or not self.manager or self.manager.state() != CB.CBManagerStatePoweredOn:
             return None
         peers = self.manager.retrievePeripheralsWithIdentifiers_([identifier]) or ()
+        self.peer_missing = not peers
         matches = [p for p in peers if p.identifier() == identifier and (p.name() or "").strip()]
         return matches[0] if len(matches) == 1 else None
 
@@ -102,9 +117,16 @@ class ExistingLink(NSObject, protocols=[objc.protocolNamed("CBCentralManagerDele
         if not self.manager or self.failure:
             return
         if self.target is not None:
-            if not self.attached and not self.input_attached and now >= self.deadline:
+            if self.reconnecting and not self.requested and now >= self.deadline:
+                self.failure = "Bluetooth did not finish disconnecting. Choose the phone again in Paired Devices."
+            elif not self.attached and not self.input_attached and now >= self.deadline:
+                self.retryable = self.requested
                 self.failure = ("The iPhone did not respond. Unlock it and choose it in Paired Devices again, "
                                 "or click Pair for Control and follow the AssistiveTouch steps.")
+            return
+        if self.saved_only:
+            # The user requested one exact ID. Never populate a list of
+            # alternatives or scan for a similar name during reconnection.
             return
         if self.scanning:
             if now >= self.deadline:
@@ -193,12 +215,74 @@ class ExistingLink(NSObject, protocols=[objc.protocolNamed("CBCentralManagerDele
 
     @objc.python_method
     def connect(self):
-        if self.requested or self.failure or not self.manager or self.target is None:
+        if self.reconnecting or self.requested or self.failure or not self.manager or self.target is None:
             return
+        self.request_connection()
+
+    @objc.python_method
+    def request_connection(self):
         self.requested = True
         self.deadline = time.monotonic() + 10
-        self.note = "Connecting to the selected device…"
+        self.note = "Reconnecting Bluetooth…" if self.reconnecting else "Connecting to the selected device…"
         self.manager.connectPeripheral_options_(self.target, None)
+
+    @objc.python_method
+    def target_connected(self):
+        # Check only for the retained identifier. This is the system's
+        # current list, not a scan. Never select a peer from these results.
+        services = [CB.CBUUID.UUIDWithString_(code) for code in ("1800", "1801", *SERVICES)]
+        peers = self.manager.retrieveConnectedPeripheralsWithServices_(services) or ()
+        key = self.target.identifier()
+        return any(peer.identifier() == key for peer in peers)
+
+    @objc.python_method
+    def begin_reconnect(self):
+        """Cancel only this client's request. The phone and its pairing stay pinned."""
+        if (not self.manager or not self.target or (self.failure and not self.retryable)
+                or self.manager.state() != CB.CBManagerStatePoweredOn):
+            return False
+        if self.retryable:
+            self.failure = None
+            self.retryable = False
+            self.shared_link = False
+            self.reconnecting = False
+            if not self.requested:
+                # The previous request already ended. There is no local
+                # connection to cancel and no disconnect callback to await.
+                self.reconnecting = True
+                self.request_connection()
+                return True
+        if not self.requested or self.reconnecting:
+            return False
+        self.reconnecting = True
+        self.resume_at = None
+        self.shared_link = False
+        self.saw_target = self.target_connected()
+        self.requested = self.attached = self.input_attached = False
+        self.note = "Disconnecting Bluetooth…"
+        self.deadline = time.monotonic() + 4
+        self.manager.cancelPeripheralConnection_(self.target)
+        return True
+
+    @objc.python_method
+    def resume_reconnect(self, now):
+        # Only the preview, after rechecking the tab and phone, can issue
+        # the second request. No delayed callback can reconnect on its own.
+        if (not self.reconnecting or self.requested or self.resume_at is None
+                or now >= self.deadline or self.failure or now < self.next_probe
+                or not self.manager or self.manager.state() != CB.CBManagerStatePoweredOn):
+            return
+        # A local cancellation callback doesn't mean the system link ended.
+        # Wait for a present -> absent transition, or make one bounded
+        # request if the OS keeps the link or never listed the phone.
+        present = self.target_connected()
+        if now < self.resume_at and (present or not self.saw_target):
+            self.saw_target |= present
+            self.next_probe = min(self.resume_at, now + RELEASE_POLL)
+            return
+        self.shared_link = present
+        self.resume_at = None
+        self.request_connection()
 
     @objc.python_method
     def choose(self, peer, nearby=False):
@@ -231,24 +315,49 @@ class ExistingLink(NSObject, protocols=[objc.protocolNamed("CBCentralManagerDele
         if state == CB.CBManagerStatePoweredOn:
             self.check(time.monotonic())
         elif state != CB.CBManagerStateUnknown:
+            self.retryable = False
             self.failure = "Bluetooth is unavailable. Check Bluetooth access for BetterMirroring."
 
     def centralManager_didConnectPeripheral_(self, manager, peer):
-        if manager == self.manager and peer == self.target and not self.failure:
+        if (manager == self.manager and peer == self.target and self.requested
+                and (not self.failure or self.retryable)):
+            # A timed-out request can still succeed during backoff. Once
+            # cancelled, requested is false and late callbacks are ignored.
+            self.failure = None
+            self.retryable = False
+            self.reconnecting = False
             self.attached = True
-            self.note = "Bluetooth link active. Waiting for keyboard and touch."
+            self.note = ("macOS still listed this iPhone as connected when BetterMirroring retried. "
+                         if self.shared_link else "Bluetooth link active. ") + "Waiting for keyboard and touch."
 
     def centralManager_didFailToConnectPeripheral_error_(self, manager, peer, error):
         if manager == self.manager and peer == self.target:
-            self.failure = "BetterMirroring could not use the selected Bluetooth connection."
+            if self.reconnecting and not self.requested:
+                self.centralManager_didDisconnectPeripheral_error_(manager, peer, error)
+            elif self.requested:
+                self.request_failed("BetterMirroring could not use the selected Bluetooth connection.")
+
+    @objc.python_method
+    def request_failed(self, message):
+        self.attached = self.requested = self.input_attached = self.reconnecting = False
+        self.retryable = self.manager.state() == CB.CBManagerStatePoweredOn
+        self.failure = message
 
     def centralManager_didDisconnectPeripheral_error_(self, manager, peer, error):
         if manager == self.manager and peer == self.target:
             self.attached = self.input_attached = False
-            self.failure = "The selected Bluetooth connection ended."
+            if self.reconnecting and not self.requested:
+                if self.resume_at is None:
+                    self.next_probe = time.monotonic()
+                    self.resume_at = self.next_probe + RELEASE_LIMIT
+                    self.deadline = self.resume_at + 2
+                    self.note = "Waiting for Bluetooth release…"
+                return
+            self.request_failed("The selected Bluetooth connection ended.")
 
     @objc.python_method
-    def stop(self):
+    def release_request(self):
+        """Let the iPhone initiate a connection without changing the selected ID."""
         manager, self.manager = self.manager, None
         if manager:
             manager.setDelegate_(None)
@@ -257,10 +366,15 @@ class ExistingLink(NSObject, protocols=[objc.protocolNamed("CBCentralManagerDele
             if self.requested and self.target is not None and manager.state() == CB.CBManagerStatePoweredOn:
                 # Release the app's local request only. Do not forget the peer.
                 manager.cancelPeripheralConnection_(self.target)
+        self.attached = self.requested = self.input_attached = self.reconnecting = False
+        self.resume_at = None
+
+    @objc.python_method
+    def stop(self):
+        self.release_request()
         self.target = None
         self.candidates = []
         self.allowed = set()
         self.seen = {}
         self.scanning = self.nearby = False
         self.query = None
-        self.attached = self.requested = self.input_attached = False

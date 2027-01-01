@@ -87,6 +87,8 @@ def states(phone, pane):
     live = bool(session and not session.stopping and pane.last and session.screen.usable())
     viewing = "Live" if live else "Waiting" if session and not session.stopping else "Offline"
     control = "Linking" if pane and pane.lookup else "Off"
+    if pane and pane.reconnect_button:
+        control = "Reconnect"
     if session and not session.stopping and pane.device:
         if live and pane.controls and pane.controls.valid():
             control = "On"

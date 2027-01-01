@@ -1,8 +1,9 @@
-"""Native AirPlay preview. Only explicit events in this window can send input."""
+"""Native AirPlay preview. Input requires confirmation in this window."""
 import sys
 import time
 from dataclasses import dataclass
 from datetime import datetime
+from math import ceil
 
 import AppKit as A
 import CoreBluetooth as CB
@@ -10,9 +11,10 @@ import Foundation as F
 import Quartz as Q
 import objc
 
-from peripheral import Peripheral
+from peripheral import Peripheral, RECONNECT_SECONDS
 from existing import ExistingLink
 from dashboard import Dashboard
+from agent_access import AgentAccess
 from devices import Phone
 from reload_state import RELOAD_NOTIFICATION, requested, save_if_requested
 from session import APP_NAME, Controls, Session, SPECIAL_KEYS
@@ -56,6 +58,62 @@ def editing_shortcut(event):
     return None
 
 
+@dataclass
+class ControlRetry:
+    """One user-initiated recovery. Only the owning tab's timer can advance it."""
+    context: tuple | None = None
+    sender: str | None = None
+    attempt: int = 1
+    next_at: float | None = None
+
+    def matches(self, context, sender, live):
+        if not context or self.context != context:
+            return False
+        # Bluetooth setup can precede the first AirPlay frame. Pin the
+        # first sender on this same receiver and screen exactly once.
+        if self.sender is None and (sender or live):
+            self.sender = sender
+        return self.sender is None or self.sender == sender
+
+    def schedule(self, now):
+        if self.next_at is None:
+            self.next_at = now + min(10 * self.attempt, 30)
+
+    def advance(self):
+        self.attempt += 1
+        self.next_at = None
+
+    def progress(self, now):
+        if self.next_at is None:
+            return f"Reconnecting · Try {self.attempt}"
+        return f"Try {self.attempt} · Next in {max(0, ceil(self.next_at - now))}s"
+
+
+@dataclass(frozen=True)
+class VerifiedTarget:
+    """Remember the user's choice only for this uninterrupted video stream."""
+    session: Session
+    receiver: object
+    screen: object
+    sender: str
+    phone: Phone
+    key: str
+    name: str
+
+    def matches(self, pane):
+        return (pane.session is self.session and not self.session.stopping
+                and self.session.receiver is self.receiver
+                and self.screen is pane.video_screen and self.session.screen is self.screen
+                and self.screen.usable() and pane.sender_name() == self.sender
+                and pane.phone is self.phone and self.phone.subscriber == self.key
+                and (not self.phone.slot or (pane.dashboard and
+                     pane.dashboard.book.saved.get(self.phone.slot) is self.phone))
+                and pane.allowed_peer(self.key))
+
+    def description(self):
+        return f"{self.name} (…{self.key[-6:]})"
+
+
 @dataclass(frozen=True)
 class ControlChoice:
     """The specific receiver and Bluetooth destination shown for one confirmation."""
@@ -66,6 +124,8 @@ class ControlChoice:
     key: str
     name: str
     saved: str
+    screen: object
+    sender_name: str
 
     @property
     def label(self):
@@ -203,6 +263,7 @@ def menu(owner):
 
 
 class Preview(F.NSObject):
+    agent = None
     dashboard = None
     close_when_stopped = False
     reloaded_from = None
@@ -258,6 +319,9 @@ class Preview(F.NSObject):
         self.last_input = None
         self.checked_direct = None
         self.enable_button = None
+        self.verified = self.reconnect_button = None
+        self.retry = None
+        self.recovery_note = ""
         # Keep the branded grid behind the entire aspect-fit video. The canvas
         # retains its original bounds for the touch coordinate transform.
         self.welcome = Welcome.alloc().initWithFrame_(view.bounds())
@@ -337,7 +401,7 @@ class Preview(F.NSObject):
             else:
                 w -= self.guide.width
                 self.guide.setFrame_(((w, 0), (self.guide.width, h)))
-            self.guide.arrange(self.device, live, stacked, self.enable_button is not None)
+            self.guide.arrange(self.device, live, stacked, self.enable_button is not None, self.stalled)
         footer = (88 if live else 50) + (34 if live and not self.pair_tip.isHidden() else 0)
         body = ((0, footer), (w, h - footer))
         self.canvas.setFrame_(body)
@@ -382,8 +446,9 @@ class Preview(F.NSObject):
         self.home.setFrame_(((0, 0), (82, 32)))
         for item in (self.existing, self.hint, self.missing):
             item.setFrame_(first)
-        if self.enable_button:
-            self.enable_button.setFrame_(first)
+        for item in (self.enable_button, self.reconnect_button):
+            if item:
+                item.setFrame_(first)
         self.action.setFrame_(second)
         if self.action.isHidden() and not self.existing.isHidden():
             self.existing.setFrame_(((0, 0 if live else 23), (width, 32 if live else 38)))
@@ -450,16 +515,23 @@ class Preview(F.NSObject):
             self.phone = phone
         elif phone.subscriber in self.saved_choices():
             self.pending_phone = phone
-            self.lookup = ExistingLink.new()
-            self.lookup.start()
-            self.lookup_until = time.monotonic() + 10
+            self.start_lookup()
         else:
             return
         self.startSession_(None)
 
     @objc.python_method
+    def start_lookup(self):
+        self.notice = ""
+        self.recovery_note = ""
+        self.lookup = ExistingLink.new()
+        self.lookup.start(saved_only=True)
+        self.lookup_until = time.monotonic() + 10
+        self.last_state = None
+
+    @objc.python_method
     def resolve_target(self, now):
-        link, profile = self.lookup, self.pending_phone
+        link, profile = self.lookup, self.pending_phone or self.phone
         # A system permission sheet can outlive the Bluetooth startup timeout.
         # Only pause while that choice is outstanding, never for a missing peer.
         self.awaiting_permission = link.waiting_for_permission(now)
@@ -468,15 +540,39 @@ class Preview(F.NSObject):
             return
         if not link.failure and link.manager.state() == CB.CBManagerStateUnknown and now < self.lookup_until:
             return
-        self.lookup = None
+        if self.retry and self.retry.next_at is not None and not link.failure:
+            if now < self.retry.next_at or self.window.attachedSheet():
+                return
+            self.retry.advance()
         key = profile.subscriber
         peer = link.saved_peer(key) if not link.failure and self.allowed_peer(key) else None
         if peer and link.reserve_saved(peer, key):
+            self.lookup = None
             self.use_target(link)
+            if self.retry:
+                context = self.reconnect_identity(link)
+                if not context or not self.device or self.device.link is not link:
+                    self.retry = None
+                    if not self.name_conflict() and not (self.device and self.device.error):
+                        self.disconnect()
+                    return
+                self.retry.context = context
+                self.device.retrying = True
+        elif self.retry and not link.failure and link.peer_missing and self.allowed_peer(key):
+            # A temporarily absent saved ID can return. A different ID,
+            # even with the same name, must never enter the retry loop.
+            self.retry.schedule(now)
         else:
+            self.lookup = self.retry = None
+            reason = link.failure or "Phone unavailable. Unlock it and check Bluetooth."
             link.stop()
             self.pending_phone = None
-            self.message("Saved phone unavailable. View only.")
+            if self.verified:
+                self.last_input = reason
+                self.recovery_note = "Unlock the phone and check Bluetooth, then retry."
+                self.last_state = None
+            else:
+                self.message("Saved phone unavailable. View only.")
 
     def startSession_(self, sender):
         if self.session:
@@ -585,6 +681,8 @@ class Preview(F.NSObject):
             return
         if self.lookup:
             reason = "Waiting for the saved iPhone."
+        elif self.reconnect_button and not self.device:
+            reason = "Click Reconnect Control."
         elif not self.device:
             reason = "Choose Paired Devices or Pair for Control."
         elif not self.device.ready():
@@ -598,7 +696,19 @@ class Preview(F.NSObject):
         self.message(f"{kind} not sent. {reason}")
 
     @objc.python_method
+    def revoke_agent(self):
+        if self.agent:
+            self.agent.close()
+            self.agent = None
+            self.last_state = None
+
+    @objc.python_method
     def disconnect(self):
+        self.revoke_agent()
+        self.verified = None
+        self.retry = None
+        self.recovery_note = ""
+        self.show_reconnect(None)
         self.dismiss_prompt()
         self.show_control_choice(None)
         self.close_guide()
@@ -640,6 +750,10 @@ class Preview(F.NSObject):
                     self.phone.subscriber = key
                     if self.phone.slot:
                         self.dashboard.book.write()
+                link = self.existing_link()
+                name = self.phone.label or (link.target.name() if link and link.target else None)
+                self.verified = VerifiedTarget(self.session, self.session.receiver, self.video_screen,
+                                               self.sender_name(), self.phone, key, name or "iPhone")
             self.notice = ""
             self.controls = controls
             self.close_guide()
@@ -711,7 +825,7 @@ class Preview(F.NSObject):
         if not self.session or self.session.stopping or not self.session.worker.is_alive():
             return
         self.notice = ""
-        if self.device or self.lookup:
+        if self.device or self.lookup or self.verified:
             self.disconnect()
         elif self.guide:
             self.close_guide()
@@ -786,6 +900,26 @@ class Preview(F.NSObject):
             self.device.start()
 
     @objc.python_method
+    def sender_name(self):
+        return (getattr(self.session.receiver, "video_name", None) or "").strip()
+
+    @objc.python_method
+    def name_conflict(self):
+        link = self.existing_link()
+        if not link or not link.target:
+            return False
+        sender = self.sender_name().casefold()
+        name = (link.target.name() or "").strip().casefold()
+        if not name or sender in ("", "iphone", name):
+            return False
+        # CoreBluetooth can alternate between a personal name and "iPhone"
+        # for the very same identifier. Only an explicitly chosen saved ID
+        # can proceed to manual verification in this case.
+        key = str(link.target.identifier())
+        return not (name == "iphone" and key == link.saved_key
+                    and key == (self.pending_phone or self.phone).subscriber)
+
+    @objc.python_method
     def control_choice(self):
         session, device = self.session, self.device
         if (not session or session.stopping or not session.worker.is_alive() or self.controls
@@ -803,7 +937,8 @@ class Preview(F.NSObject):
         if device.link and not name and self.phone.subscriber != key:
             return None
         saved = (self.pending_phone or self.phone).label
-        return ControlChoice(session, device, session.name, target, key, name or "", saved)
+        return ControlChoice(session, device, session.name, target, key, name or "", saved,
+                             session.screen, self.sender_name())
 
     @objc.python_method
     def show_control_choice(self, choice):
@@ -840,6 +975,27 @@ class Preview(F.NSObject):
               not link.unambiguous(choice.device.peer, getattr(self.session.receiver, "video_name", None))):
             self.disconnect()
             self.message("Select your phone in Paired Devices.")
+        elif (choice.target and choice.name.strip().casefold() == "iphone"
+              and choice.sender_name.casefold() not in ("", "iphone")):
+            alert = A.NSAlert.new()
+            alert.setMessageText_("Verify the same iPhone")
+            alert.setInformativeText_(
+                f"AirPlay · {choice.sender_name[:64]}\n{choice.help()}\n\n"
+                "Bluetooth reports a generic name. On the saved iPhone, check that Screen Mirroring "
+                f"shows {choice.receiver} with a checkmark. Cancel if unsure.")
+            alert.addButtonWithTitle_("Cancel")
+            alert.addButtonWithTitle_("Same iPhone")
+
+            def verify(result):
+                if result != A.NSAlertSecondButtonReturn:
+                    return
+                current = self.control_choice()
+                if (self.enable_button is sender and current == choice and current.target is choice.target
+                        and not self.name_conflict() and (not self.dashboard or self.dashboard.showing(self))):
+                    self.enable_control()
+                self.tick_(None)
+
+            self.prompt(alert, verify)
         else:
             self.enable_control()
         self.tick_(None)
@@ -856,7 +1012,7 @@ class Preview(F.NSObject):
                      if p.identifier() == key and p.name()), None)
 
     def existing_(self, sender):
-        if (self.controls or self.lookup or not self.session or self.session.stopping
+        if (self.controls or self.lookup or self.retry or self.reconnect_button or not self.session or self.session.stopping
                 or not self.session.worker.is_alive()):
             return
         device = self.device
@@ -893,7 +1049,7 @@ class Preview(F.NSObject):
             self.last_state = None
             return
         link = device.link
-        if not link or device.ready():
+        if not link or device.ready() or device.listening_saved:
             return
         if link.target and self.stalled:
             self.retry_prompt(device, link)
@@ -970,31 +1126,148 @@ class Preview(F.NSObject):
         self.prompt(sheet, choose)
 
     @objc.python_method
+    def control_dropped(self):
+        # Stop the old service, discard queued input and revoke the agent.
+        # Keep the reservation so a different tab can't take the phone.
+        target = self.verified
+        failed = not self.controls
+        self.disconnect()
+        self.phone, self.verified = target.phone, target
+        if failed:
+            self.recovery_note = "Reconnect failed. Check Bluetooth or open ⓘ."
+        self.notice = ""
+
+    @objc.python_method
+    def show_reconnect(self, target):
+        # Replace the button when its stream or target changes. A delayed
+        # click must never start a lookup for a different phone.
+        button = self.reconnect_button
+        if button:
+            if button.target_ref is target and button.screen is self.video_screen:
+                return
+            button.removeFromSuperview()
+            self.reconnect_button = None
+        if not target:
+            return
+        button = self.reconnect_button = session_button(
+            self.actions, "Reconnect Control", self, "reconnectControl:", primary=True)
+        button.setFont_(A.NSFont.systemFontOfSize_weight_(13, A.NSFontWeightSemibold))
+        button.target_ref, button.screen = target, self.video_screen
+        if isinstance(target, VerifiedTarget):
+            description = target.description()
+        else:
+            description = f"{target.target.name()} (…{str(target.target.identifier())[-6:]})"
+        help_text = f"Keep retrying Bluetooth for {description} on {self.session.name}. Video stays on."
+        button.setToolTip_(help_text)
+        button.setAccessibilityHelp_(help_text)
+
+    def reconnectControl_(self, sender):
+        if (not sender or sender is not self.reconnect_button or self.lookup or self.retry or self.controls or not self.session
+                or self.session.stopping or not self.session.worker.is_alive() or self.window.attachedSheet()
+                or sender.screen is not self.video_screen or self.session.screen is not sender.screen
+                or not sender.screen.usable() or (self.dashboard and not self.dashboard.showing(self))):
+            return
+        target = sender.target_ref
+        if target is self.verified and not self.device and target.matches(self):
+            self.retry = ControlRetry(sender=target.sender)
+            self.start_lookup()
+        elif target is self.existing_link() and self.stalled:
+            self.reconnect_input(self.device, target)
+        self.tick_(None)
+
+    @objc.python_method
+    def reconnect_identity(self, link):
+        if (not self.session or self.session.stopping or self.session.screen.ended.is_set()
+                or not link or not link.target
+                or self.controls or self.name_conflict() or (self.dashboard and not self.dashboard.showing(self))):
+            return None
+        key = str(link.target.identifier())
+        if not self.allowed_peer(key) or (link.saved_key and link.saved_key != key):
+            return None
+        profile = self.pending_phone or self.phone
+        return (self.session, self.session.receiver, self.session.screen,
+                link, key, profile.slot, profile.subscriber)
+
+    @objc.python_method
+    def reconnect_input(self, device, link, *, refresh=False):
+        if self.retry or self.device is not device or device.link is not link:
+            return
+        if refresh:
+            # An explicit repair of an apparently connected phone. Revoke
+            # control before releasing Bluetooth, just as on a real drop.
+            if (not self.controls or not self.controls.valid() or not self.verified
+                    or not self.verified.matches(self) or not link.target
+                    or self.verified.key != str(link.target.identifier()) or self.name_conflict()
+                    or (self.dashboard and not self.dashboard.showing(self))):
+                return
+            self.revoke_agent()
+            self.controls.release()
+            self.controls = None
+        elif not self.stalled:
+            return
+        context = self.reconnect_identity(link)
+        if not context or not device.reconnect(refresh=refresh):
+            if refresh:
+                self.control_dropped()
+            return
+        sender = self.sender_name()
+        self.retry = ControlRetry(context, sender if self.video_screen or sender else None)
+        device.retrying = True
+        self.pairing_since = time.monotonic()
+        self.notice = ""
+        self.last_state = None
+
+    @objc.python_method
     def retry_prompt(self, device, link):
         target = link.target
+        key = str(target.identifier())
+        screen = self.video_screen
+
+        def can_listen():
+            return (screen and screen is self.video_screen and screen is self.session.screen and screen.usable()
+                    and device.can_listen() and key == (self.pending_phone or self.phone).subscriber
+                    and self.allowed_peer(key) and not self.name_conflict()
+                    and (not self.dashboard or self.dashboard.showing(self)))
+
+        offer_reconnect = bool(can_listen())
         sheet = A.NSAlert.new()
-        sheet.setMessageText_(f"Finish control for {target.name()}")
-        sheet.setInformativeText_(
-            device.progress() + "\n\nUnlock this iPhone and click Retry Input. "
-            "For a new phone, click Pair for Control and follow the AssistiveTouch steps.")
-        sheet.addButtonWithTitle_("Retry Input")
+        sheet.setMessageText_(f"Bluetooth control · {target.name()}")
+        help_text = ("Unlock the iPhone and click Reconnect Control once. Keep this tab open. "
+                     "BetterMirroring retries this phone until keyboard and touch are ready. "
+                     "Stop Waiting cancels retries and keeps AirPlay running.")
+        if offer_reconnect:
+            help_text += (
+                f"\n\nIf it still says Connected without input, Reconnect from iPhone makes this Mac "
+                f"discoverable for {RECONNECT_SECONDS} seconds. Only the saved iPhone (…{key[-6:]}) can "
+                f"provide input. After discovery, the tab keeps listening until you stop waiting.\n\n"
+                f"Open {PAIRING_PATH}. Tap {self.mac_name} if disconnected. "
+                "If two entries say Connected, leave both alone. Cancel new pairing requests.")
+        elif not link.saved_key:
+            help_text += " For a new phone, click Pair for Control and follow the AssistiveTouch steps."
+        sheet.setInformativeText_(f"{self.session.name} · Bluetooth …{key[-6:]}\n"
+                                  + device.progress() + "\n\n" + help_text)
+        sheet.addButtonWithTitle_("Reconnect Control")
         sheet.addButtonWithTitle_("Cancel")
-        sheet.addButtonWithTitle_("Pair for Control")
+        if offer_reconnect:
+            sheet.addButtonWithTitle_("Reconnect from iPhone")
+        elif not link.saved_key:
+            sheet.addButtonWithTitle_("Pair for Control")
 
         def choose(result):
             if (self.device is not device or device.ready() or device.link is not link
                     or link.target is not target or link.failure):
                 return
             if result == A.NSAlertFirstButtonReturn:
-                # Re-publish the HID service when alone or rejoin a shared
-                # service without dropping its other clients. Keep the exact
-                # outbound link. Never auto-select a replacement peripheral.
-                device.link = None
-                self.disconnect()
-                self.use_target(link)
+                if (key == str(target.identifier()) and screen is self.video_screen
+                        and (not screen or (screen is self.session.screen and screen.usable()))):
+                    self.reconnect_input(device, link)
             elif result == A.NSAlertThirdButtonReturn:
-                self.disconnect()
-                self.pairing_guide()
+                if offer_reconnect:
+                    if can_listen():
+                        device.listen_for_saved()
+                elif not link.saved_key:
+                    self.disconnect()
+                    self.pairing_guide()
             self.tick_(None)
 
         self.prompt(sheet, choose)
@@ -1011,8 +1284,9 @@ class Preview(F.NSObject):
         sheet.setInformativeText_(
             f"{device.progress()}\n\n"
             f"On this iPhone, open {PAIRING_PATH}. Tap {self.mac_name}.\n\n"
-            "Check behind this window for the Mac prompt. Confirm only matching Bluetooth codes. "
-            "Already paired? Open Paired Devices and choose your iPhone.\n\n"
+            "Check behind this window for the Mac prompt. Confirm only matching Bluetooth codes.\n\n"
+            "Already connected or seeing two Macs? Don’t guess. Choose Paired Devices and select "
+            "the saved iPhone. Wait for both keyboard and touch before enabling control.\n\n"
             f"{ZOOM_REQUIRED}")
         sheet.addButtonWithTitle_("Keep Waiting")
         sheet.addButtonWithTitle_("View Only")
@@ -1052,9 +1326,16 @@ class Preview(F.NSObject):
     def details_(self, sender):
         if not self.session and not self.end_report:
             return
+        link = self.existing_link()
+        if link and link.target and self.stalled and not self.device.ready() and not self.device.listening_saved:
+            self.retry_prompt(self.device, link)
+            return
         alert = A.NSAlert.new()
         alert.setMessageText_("Connection details" if self.session else "Last connection")
         detail = self.session.playback_status() if self.session else self.end_report
+        if self.retry:
+            detail += ("\n\nRetrying this iPhone until keyboard and touch are ready. Keep it unlocked "
+                       "and stay on this tab. Stop Waiting cancels retries and keeps video on.")
         if self.session and self.session.previous_end:
             detail += "\n\nPrevious stream\n" + self.session.previous_end
         if self.device:
@@ -1063,7 +1344,66 @@ class Preview(F.NSObject):
                 detail += "\n\n" + self.enable_button.toolTip() + f"\n{ZOOM_REQUIRED}"
         elif self.session and self.last_input:
             detail += "\n\nPrevious input connection\n" + self.last_input
+        if self.verified and not self.controls:
+            detail += f"\n\n{self.session.name} · {self.verified.description()}\nAgent access is off."
+            if not self.device and not self.lookup:
+                detail += ("\n\nUnlock this iPhone and check Bluetooth on both devices. Reconnect Control "
+                           "retries only this phone. When keyboard and touch are ready, check the receiver "
+                           "on the iPhone before clicking Enable Control.\n\n"
+                           f"If the Mac is disconnected, open {PAIRING_PATH} and tap {self.mac_name}. "
+                           "If two entries say Connected, leave both alone. Cancel new pairing prompts.\n\n"
+                           "Choose View Only to release this phone. Use Paired Devices to choose another "
+                           "phone or Pair for Control to start a new pairing.")
         device = self.device
+        if self.controls and self.controls.valid() and self.phone.subscriber:
+            controls, key, grant = self.controls, self.phone.subscriber, self.agent
+            detail += f"\n\n{self.session.name} · Bluetooth …{key[-6:]}"
+            if grant:
+                detail += "\nAgent access is paused while this dialog is open. Close it to resume."
+                code = A.NSTextField.textFieldWithString_(grant.code)
+                code.setEditable_(False)
+                code.setSelectable_(True)
+                code.setAccessibilityLabel_("Agent code")
+                code.setFrameSize_((252, 24))
+                alert.setAccessoryView_(code)
+            else:
+                detail += ("\nManual control is on. Agent access is off.\n\n"
+                           "Allow Agent lets programs running under your Mac account read this screen "
+                           "and send input for 10 minutes while this tab is selected. "
+                           "Share the code only with a trusted local agent. Reconnecting turns access off.")
+            alert.addButtonWithTitle_("OK")
+            alert.addButtonWithTitle_("Stop Agent" if grant else "Allow Agent")
+            repair = bool(self.verified and link and link.target and link.requested)
+            if repair:
+                detail += ("\n\nTaps not working? Unlock the iPhone and check Zoom is on at 1×. "
+                           "Reconnect Control pauses input, ends agent access and requests fresh "
+                           "keyboard and touch subscriptions. Video stays on.")
+                alert.addButtonWithTitle_("Reconnect Control")
+
+            def authorize(result):
+                if result == A.NSAlertThirdButtonReturn and repair:
+                    if self.controls is controls and self.agent is grant and self.phone.subscriber == key:
+                        self.reconnect_input(device, link, refresh=True)
+                        self.tick_(None)
+                    return
+                if result != A.NSAlertSecondButtonReturn or self.agent is not grant:
+                    return
+                if grant:
+                    self.revoke_agent()
+                elif self.controls is controls and self.phone.subscriber == key:
+                    access = AgentAccess(self)
+                    try:
+                        access.start()
+                    except (OSError, RuntimeError):
+                        self.message("Agent unavailable. Check this tab and its Bluetooth connection.")
+                        return
+                    self.agent = access
+                self.last_state = None
+                self.tick_(None)
+
+            alert.setInformativeText_(detail)
+            self.prompt(alert, authorize)
+            return
         if device and not self.existing_link() and not device.ready():
             detail += ("\n\nOpening Apple’s iPhone Mirroring ends this AirPlay session. "
                        "It requires a locked, nearby iPhone on the same Apple Account.")
@@ -1087,6 +1427,10 @@ class Preview(F.NSObject):
         choice = self.control_choice() if live else None
         self.show_control_choice(choice)
         link = self.existing_link()
+        lost = bool(self.verified and not self.device and not self.lookup)
+        stalled_link = bool(link and link.target and self.stalled and not self.device.listening_saved)
+        retry = (self.verified if lost else link if stalled_link else None) if live else None
+        self.show_reconnect(retry)
         pairing = bool(self.device and not link and not self.device.ready() and not session.stopping)
         waiting_for_target = bool(link and link.target and not self.device.ready()
                                   and self.device.ignored_subscriber and not session.stopping)
@@ -1102,6 +1446,10 @@ class Preview(F.NSObject):
         self.stop_button.setHidden_(False)
         self.stop_button.setEnabled_(not session.stopping)
         self.details_button.setHidden_(False)
+        details = ("Connection details and agent access" if active else
+                   "Bluetooth help and connection details" if stalled_link else "Connection details")
+        self.details_button.setToolTip_(details)
+        self.details_button.setAccessibilityLabel_(details)
         self.home.setHidden_(not active or bool(self.notice))
         self.action.setHidden_(session.stopping)
         self.action.setEnabled_(True)
@@ -1123,7 +1471,12 @@ class Preview(F.NSObject):
                 if waiting_for_target:
                     hint = ("Ignored a different Bluetooth connection.\n"
                             "Unlock the selected iPhone and keep it nearby.")
-                if not self.device.kinds:
+                if link.failure:
+                    status = "Bluetooth unavailable"
+                elif link.reconnecting:
+                    status = link.note
+                    hint = "Keep this iPhone unlocked."
+                elif not self.device.kinds:
                     if link.attached:
                         status = "Linked · No input"
                     elif link.target:
@@ -1155,6 +1508,8 @@ class Preview(F.NSObject):
             status = f"Control → {link.target.name()}" if active else f"{status} · {link.target.name()}"
         if self.phone.label and not (link and link.target):
             status = f"{status} · {self.phone.label[:16]}"
+        if self.agent:
+            status = f"Agent · {self.agent.code}"
         self.status.setToolTip_(status)
         self.action.setTitle_(title)
         self.action.setToolTip_("Disconnect Bluetooth input and keep AirPlay running."
@@ -1164,7 +1519,7 @@ class Preview(F.NSObject):
         self.status.setStringValue_(status)
         self.hint.setStringValue_(self.notice or hint)
         offer = (not session.stopping and not self.notice and
-                 (not self.device or (link and not self.device.ready())))
+                 (not self.device or (link and not link.reconnecting and not self.device.ready())))
         self.existing.setTitle_(CONTROL_MENU if not link else
                                 "Choose your iPhone" if link.candidates and not self.device.peer
                                 else "Connection options")
@@ -1180,8 +1535,38 @@ class Preview(F.NSObject):
         self.hint.setHidden_(bool(pairing or offer or (live and waiting_for_target) or (active and not self.notice)))
         if pairing and not live and not self.guide:
             self.welcome.guide.setStringValue_(PAIRING_TIP)
-        if self.lookup:
+        if retry:
+            self.existing.setHidden_(True)
+            self.missing.setHidden_(True)
+            self.hint.setHidden_(True)
+            self.action.setImage_(None)
+            self.pair_tip.setHidden_(False)
+            if lost:
+                status = "Control disconnected"
+                title = "View Only"
+                self.action.setToolTip_("Release this Bluetooth target and keep mirroring.")
+                name = " ".join(self.verified.name.split())
+                if len(name) > 14:
+                    name = name[:13] + "…"
+                tip = (f"{name} (…{self.verified.key[-6:]}) · Agent access off\n"
+                       + (self.recovery_note or "Reconnect this phone or choose View Only to switch."))
+            else:
+                status = f"Waiting for input · {link.target.name()}"
+                title = "Stop Waiting"
+                step = ("Unlock the selected iPhone. Another phone was ignored." if waiting_for_target
+                        else "Mac still had a connection. Open ⓘ for help." if link.shared_link
+                        else "Open ⓘ for iPhone steps.")
+                tip = self.device.input_summary() + "\n" + step
+            if self.notice:
+                tip = tip.split("\n")[0] + "\n" + self.notice
+            self.status.setStringValue_(status)
+            self.status.setToolTip_(self.last_input if lost else self.device.progress())
+            self.action.setTitle_(title)
+            self.pair_tip.setStringValue_(tip)
+            self.pair_tip.setToolTip_(tip)
+        elif self.lookup:
             message = ("Allow Bluetooth on Mac" if self.awaiting_permission else
+                       f"Reconnecting to {self.verified.name}…" if self.verified else
                        f"Connecting to {self.pending_phone.label}…")
             self.status.setStringValue_(message)
             self.status.setToolTip_(message)
@@ -1206,14 +1591,40 @@ class Preview(F.NSObject):
         elif live and not active and self.device and self.device.ready() and self.last[0] < self.last[1]:
             self.status.setStringValue_("Verify Bluetooth device")
             self.hint.setStringValue_("Disconnect input and choose your iPhone in Paired Devices.")
-        if link and link.target and self.stalled and not session.stopping:
+        if link and self.device.listening_saved and not session.stopping:
+            discovering = bool(self.device.reconnect_until)
+            self.existing.setHidden_(True)
+            self.hint.setHidden_(True)
+            self.status.setStringValue_("Reconnect on iPhone" if discovering else "Waiting for input")
+            self.status.setToolTip_(link.note)
+            self.pair_tip.setHidden_(not live)
+            self.pair_tip.setStringValue_(PAIRING_TIP + "\nTap your Mac. Cancel new pairing requests."
+                                         if discovering else "Discovery ended. Still waiting for input.\n"
+                                         "To try again, stop waiting and open Paired Devices.")
+            self.pair_tip.setToolTip_(link.note)
+        elif stalled_link and not live and not session.stopping:
             self.existing.setHidden_(False)
             self.hint.setHidden_(True)
             self.missing.setHidden_(True)
-            self.existing.setTitle_("Fix Control…")
+            self.existing.setTitle_("Bluetooth Help…")
             self.status.setStringValue_(f"Input missing · {link.target.name()}")
         if link and not link.target:
             self.missing.setHidden_(True)
+        if self.retry:
+            self.existing.setHidden_(True)
+            self.missing.setHidden_(True)
+            self.hint.setHidden_(False)
+            self.hint.setStringValue_(self.retry.progress(time.monotonic()))
+            self.action.setTitle_("Stop Waiting")
+            self.action.setImage_(None)
+            self.action.setToolTip_("Stop retrying Bluetooth and keep mirroring.")
+            self.pair_tip.setHidden_(not live)
+            progress = ("Looking for the saved iPhone" if self.lookup else
+                        "Bluetooth connection failed" if link and link.failure else self.device.input_summary())
+            tip = progress + "\n" + (self.notice or ("Another phone was ignored." if waiting_for_target
+                                                   else "Keep the iPhone unlocked and stay on this tab."))
+            self.pair_tip.setStringValue_(tip)
+            self.pair_tip.setToolTip_(tip)
         self.layout()
         if self.dashboard:
             self.tile.update(self, self.dashboard.current is self)
@@ -1222,6 +1633,9 @@ class Preview(F.NSObject):
 
     @objc.python_method
     def clear_video(self):
+        self.verified = None
+        self.show_reconnect(None)
+        self.revoke_agent()
         # The next sender may be a different phone. Never carry an enabled
         # route, an outstanding confirmation, or a gesture across streams.
         screen, self.video_screen = self.video_screen, None
@@ -1257,16 +1671,20 @@ class Preview(F.NSObject):
             self.idle(None if s.stopping else s.error)
             return
         now = time.monotonic()
-        if self.lookup:
-            if s.stopping:
-                self.disconnect()
-            else:
-                self.resolve_target(now)
         screen = s.screen
         frame = screen.frame
         live = not s.stopping and frame is not None and screen.usable()
         if self.video_screen and (not live or self.video_screen is not screen):
             self.clear_video()
+        if self.verified and not self.verified.matches(self):
+            self.disconnect()
+        if self.retry and (s.stopping or (self.dashboard and not self.dashboard.showing(self))):
+            self.disconnect()
+        if self.lookup:
+            if s.stopping:
+                self.disconnect()
+            else:
+                self.resolve_target(now)
         if live and self.displayed is not frame:
             self.video_screen = screen
             self.canvas.setImage_(image_for_frame(frame))
@@ -1284,18 +1702,49 @@ class Preview(F.NSObject):
             self.disconnect()
             link = None
             self.message("Select your phone in Paired Devices.")
-        if live and link and link.target:
-            video = getattr(s.receiver, "video_name", None)
-            target = (link.target.name() or "").strip().casefold()
-            if (video and video.casefold() not in ("iphone", target) and target):
-                self.device.stop("The AirPlay and Bluetooth names differ. Check both phones before retrying.")
+        if live and self.name_conflict():
+            self.verified = None
+            self.device.stop("The AirPlay and Bluetooth names differ. Check both phones before retrying."
+                             f"\nAirPlay · {self.sender_name()[:64]}\nBluetooth · {link.target.name()[:64]}")
+            link = None
+        if link and self.device.listening_saved and (
+                not live or (self.dashboard and not self.dashboard.showing(self))
+                or link.saved_key != (self.pending_phone or self.phone).subscriber
+                or not self.allowed_peer(link.saved_key)):
+            self.disconnect()
+            link = None
+        if self.retry and link:
+            # Keep checking the original receiver and phone through every
+            # backoff and cancellation, even after Bluetooth connects.
+            if not self.retry.matches(self.reconnect_identity(link), self.sender_name(), live):
+                self.disconnect()
                 link = None
+            elif link.reconnecting:
+                link.resume_reconnect(now)
         if link and link.target and not self.device.ready():
             self.device.reconcile(now)
         if link and (link.scanning or not self.device.ready()):
             link.check(now)
-            if link.failure:
+            if link.failure and not (self.retry and link.retryable):
                 self.device.stop(link.failure)
+        if self.retry and link and not self.device.error:
+            # Check subscriptions first so a late success wins over a timer.
+            if self.device.ready():
+                self.retry = None
+                self.device.retrying = False
+            elif link.attached or link.retryable:
+                self.retry.schedule(now)
+                if now >= self.retry.next_at and not self.window.attachedSheet():
+                    if self.device.reconnect():
+                        self.retry.advance()
+                        self.pairing_since = now
+                        self.notice = ""
+                    else:
+                        self.device.stop("Bluetooth cannot retry this phone. Check Bluetooth access.")
+        if (self.verified and self.device and (self.device.error or (self.controls and not self.device.ready()))):
+            # A dropped input link is not consent to retry. Leave AirPlay
+            # running and wait for this phone's Reconnect Control button.
+            self.control_dropped()
         if self.device and self.device.error:
             alert = A.NSAlert.new()
             alert.setMessageText_(f"Control unavailable for {s.name}")
@@ -1307,6 +1756,8 @@ class Preview(F.NSObject):
                 self.prompt(alert)
             else:
                 self.message("Control unavailable. Check Bluetooth.")
+        if self.agent and (not self.agent.valid() or self.agent.task.done()):
+            self.revoke_agent()
         if self.controls and not self.controls.valid():
             self.disconnect()
         if self.controls and getattr(self.device, "typing_warning", False) is True:
@@ -1329,12 +1780,13 @@ class Preview(F.NSObject):
             self.notice = ""
         # This only changes the help offered. No system pairing result is
         # available here, and a slow phone can still subscribe afterwards.
-        self.stalled = bool(self.device and not self.device.ready() and (not link or link.target)
+        self.stalled = bool(not self.retry and self.device and not self.device.ready()
+                            and (not link or (link.target and not link.reconnecting and not self.device.listening_saved))
                             and now - self.pairing_since >= (10 if link else 35))
         state = (live, s.stopping, self.last, s.pin, self.notice, bool(self.controls), self.stalled, multiple,
-                 self.awaiting_permission,
+                 self.awaiting_permission, self.retry and self.retry.progress(now),
                  self.device and (self.device.status, self.device.ready(), self.device.ignored_subscriber),
-                 link and link.note)
+                 link and (link.note, link.failure), link and link.target and link.target.name(), self.sender_name())
         if self.last_state != state:
             self.update_panel(live)
             self.last_state = state
@@ -1373,12 +1825,16 @@ if __name__ == "__main__":
     app = A.NSApplication.sharedApplication()
     if "--self-test" in sys.argv:
         import av
+        from agent_access import encode
         from peripheral import device_info, hid_service
         from zeroconf.asyncio import AsyncZeroconf
         device_info()
         hid_service()
         av.CodecContext.create("h264", "r")
-        image_for_frame(av.VideoFrame(390, 844, "yuv420p"))
+        frame = av.VideoFrame(390, 844, "yuv420p")
+        image_for_frame(frame)
+        if not encode(frame).startswith("iVBORw0KGgo"):
+            raise RuntimeError("Agent PNG capture unavailable")
         preview = Preview.new()
         preview.make_window()
         Dashboard.new().build(preview)

@@ -152,6 +152,32 @@ class Backend:
         return [op for op in OP_NAMES if self.supports(op)]
 
 
+MAC_CHOICE = ("Choose a Mac iPhone connection first. For Apple iPhone Mirroring run "
+              "'phone-harness config set ios.backend apple'. For BetterMirroring run "
+              "'phone-harness config set ios.backend bettermirroring'. "
+              "Use PHONE_HARNESS_IOS_BACKEND for one process.")
+
+
+class UnselectedIPhone(Backend):
+    """Importing helpers for unrelated tasks must neither open nor select an app."""
+    name = "unselected"
+
+    def send(self, op, **kw):
+        raise RuntimeError(MAC_CHOICE)
+
+
+def validate_mac_grant(platform):
+    """A tab selector must never silently route to Apple or a cloud phone."""
+    from . import config
+    if sys.platform != "darwin" or "PHONE_HARNESS_BETTERMIRRORING_SESSION" not in os.environ:
+        return
+    target = platform if platform is not None else os.environ.get("PHONE_HARNESS_PLATFORM", "")
+    if (target.lower() not in ("ios", "iphone") or config.get("ios.backend") != "bettermirroring"
+            or os.environ.get("PHONE_HARNESS_SESSION")):
+        raise RuntimeError("For a BetterMirroring grant, select PHONE_HARNESS_PLATFORM=ios and "
+                           "ios.backend=bettermirroring without a cloud session selector.")
+
+
 def local_platform(platform):
     """Resolve a personal phone only after cloud and explicit choices are settled."""
     platform = platform.lower()
@@ -170,6 +196,7 @@ def connect(platform=None, **kw):
     helpers.py binds one of these as its default.
     """
     from . import config
+    validate_mac_grant(platform)
     if platform is None:
         platform, source = config.lookup("platform")
         if not source.startswith("env:"):
@@ -205,6 +232,12 @@ def connect(platform=None, **kw):
             if sys.platform == "linux":
                 raise RuntimeError("The local receiver only supports iPhone.")
             raise RuntimeError("Local iPhone control supports macOS, Windows and Linux.")
+        if platform != "ipad":
+            backend = config.get("ios.backend")
+            if backend == "bettermirroring":
+                return importlib.import_module(".mac_mirror", __package__).MacMirror(**kw)
+            if backend != "apple":
+                return UnselectedIPhone()
         return importlib.import_module(".ios", __package__).IPhone(**kw)
     if platform == "android":
         return importlib.import_module(".android", __package__).Android(**kw)

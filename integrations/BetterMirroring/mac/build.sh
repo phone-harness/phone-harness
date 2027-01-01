@@ -42,7 +42,8 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
 if [ "${1:-}" = "--check" ]; then
-    run_mac --with aiohttp==3.14.5 python -m unittest discover -s wireless_iphone -t tests -p 'test_mac_*.py' -v
+    run_mac --with aiohttp==3.14.5 --with pyobjc-framework-Vision==13.1 \
+        python -m unittest discover -s wireless_iphone -t tests -p 'test_mac_*.py' -v
 fi
 
 mkdir "$stage/build"

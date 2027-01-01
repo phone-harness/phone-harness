@@ -78,28 +78,27 @@ or [Linux guide](integrations/BetterMirroring/linux/README.md#cli-access).
 
 ### Mac
 
-Agent control uses Apple’s iPhone Mirroring. If BetterMirroring is already
-in Applications, leave it alone. Otherwise offer it once as an optional extra.
+Ask before running diagnostics or opening either app. Skip this question
+only if the user has already chosen a connection.
 
-> Would you also like me to download and install BetterMirroring? It lets
-> you mirror and control an unlocked iPhone yourself. I’ll still use
-> Apple’s iPhone Mirroring for agent tasks.
+> Which connection do you want to use for your iPhone on this Mac?
+> - **iPhone Mirroring** uses Apple’s app with the physical iPhone locked.
+> - **BetterMirroring** uses Screen Mirroring and Bluetooth with the iPhone unlocked.
 
-Only after they agree, download the [Mac source installer](integrations/BetterMirroring/downloads/BetterMirroring-macOS.zip?raw=1),
-unzip it and run `sh BetterMirroring-macOS.command` in the extracted folder.
-It builds locally with uv. Don’t open a second mirroring session. If they
-decline or the install fails, continue with Apple’s setup.
+Give both options equal weight. Wait for a choice. Never switch on failure.
+Use `PHONE_HARNESS_IOS_BACKEND=apple` or `PHONE_HARNESS_IOS_BACKEND=bettermirroring`
+for that process. Save `ios.backend` only if the user asks to remember it.
 
-- Pair iPhone Mirroring with the phone once (open the app; the pairing prompts
-  need the physical phone).
-- Grant **Accessibility** and **Screen Recording** in System Settings →
-  Privacy & Security to the app that runs your commands (a terminal, or your
-  own agent app). `phone-harness doctor ios` names that app. Screen Recording
-  takes effect after that app restarts.
-
-Check first — `phone-harness doctor ios` — and only ask for what is missing.
-Keep the physical iPhone **locked**. Bring the Mirroring window forward
-for verification. If it shows a prompt, wait for the user to clear it.
+- **iPhone Mirroring** — Run `phone-harness doctor ios`. Follow the
+  [Apple setup steps](setup/ios.md#iphone-mirroring) for any missing
+  pairing or permissions. Ask the user to clear prompts and lock the iPhone.
+- **BetterMirroring** — Check that `phone-harness --help` lists `ios.backend`.
+  The 0.3.4 release lacks BetterMirroring agent access on Mac. If either component
+  is missing, stop and ask before installing compatible builds or restarting.
+  Follow [BetterMirroring setup](setup/ios.md#bettermirroring). Have the user
+  verify the receiver on the same phone before enabling input and granting
+  access. Pin every command to the tab’s agent code. Never use a cloud
+  session ID or the four-character AirPlay suffix for this.
 
 ## 3. Android
 
@@ -124,8 +123,8 @@ target uncertain, stop and ask. Use `PHONE_HARNESS_PLATFORM=ios` or
 using the verified archive, keep using it through the demo.
 
 Check that `connection_state()` returns `ready`. If it doesn’t, stop and
-report the status. On Mac the physical iPhone stays locked. Have the user
-clear any prompts in the Mirroring window. For a Windows or Linux iPhone
+report the status. With Apple’s iPhone Mirroring, keep the iPhone locked
+and have the user clear any prompts in the window. With BetterMirroring
 or a desk Android, keep the phone unlocked and check `ensure_device()`.
 
 For a read-only proof, inspect `screenshot()` and read `screen()`. Describe

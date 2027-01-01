@@ -422,6 +422,7 @@ class MacTests(unittest.TestCase):
         with patch("preview.Peripheral") as peripheral:
             device = peripheral.new.return_value
             device.error, device.link, device.status = None, None, "Waiting"
+            device.kinds = set()
             device.ready.return_value = False
             from existing import CB
             with patch.object(CB, "CBCentralManager"):
@@ -756,6 +757,8 @@ class MacTests(unittest.TestCase):
         image = delegate.canvas.image()
         with patch.object(preview.A, "NSAlert") as alert, patch.object(preview, "Peripheral") as ble:
             ble.new.return_value.error = ble.new.return_value.link = None
+            ble.new.return_value.kinds = set()
+            ble.new.return_value.status = "Starting Bluetooth…"
             ble.new.return_value.ready.return_value = False
             delegate.missing_(None)
             _, choose = alert.new.return_value.beginSheetModalForWindow_completionHandler_.call_args.args
@@ -775,7 +778,9 @@ class MacTests(unittest.TestCase):
     def test_publish_hid_before_advertising_short_name(self):
         from peripheral import CB, Peripheral
         device = Peripheral.new()
-        manager = MagicMock()
+        with patch.object(CB, "CBPeripheralManager"):
+            device.start()
+        manager = device.manager
         manager.state.return_value = CB.CBManagerStatePoweredOn
         device.peripheralManagerDidUpdateState_(manager)
         manager.addService_.assert_called_once_with(device.info)
