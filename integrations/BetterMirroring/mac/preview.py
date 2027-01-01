@@ -62,8 +62,18 @@ def editing_shortcut(event):
 class ControlRetry:
     """One user-initiated recovery. Only the owning tab's timer can advance it."""
     context: tuple | None = None
+    sender: str | None = None
     attempt: int = 1
     next_at: float | None = None
+
+    def matches(self, context, sender, live):
+        if not context or self.context != context:
+            return False
+        # Bluetooth setup can precede the first AirPlay frame. Pin the
+        # first sender on this same receiver and screen exactly once.
+        if self.sender is None and (sender or live):
+            self.sender = sender
+        return self.sender is None or self.sender == sender
 
     def schedule(self, now):
         if self.next_at is None:
@@ -1159,7 +1169,7 @@ class Preview(F.NSObject):
             return
         target = sender.target_ref
         if target is self.verified and not self.device and target.matches(self):
-            self.retry = ControlRetry()
+            self.retry = ControlRetry(sender=target.sender)
             self.start_lookup()
         elif target is self.existing_link() and self.stalled:
             self.reconnect_input(self.device, target)
@@ -1167,14 +1177,15 @@ class Preview(F.NSObject):
 
     @objc.python_method
     def reconnect_identity(self, link):
-        if (not self.session or self.session.stopping or not link or not link.target
+        if (not self.session or self.session.stopping or self.session.screen.ended.is_set()
+                or not link or not link.target
                 or self.controls or self.name_conflict() or (self.dashboard and not self.dashboard.showing(self))):
             return None
         key = str(link.target.identifier())
         if not self.allowed_peer(key) or (link.saved_key and link.saved_key != key):
             return None
         profile = self.pending_phone or self.phone
-        return (self.session, self.session.receiver, self.session.screen, self.sender_name(),
+        return (self.session, self.session.receiver, self.session.screen,
                 link, key, profile.slot, profile.subscriber)
 
     @objc.python_method
@@ -1199,7 +1210,8 @@ class Preview(F.NSObject):
             if refresh:
                 self.control_dropped()
             return
-        self.retry = ControlRetry(context)
+        sender = self.sender_name()
+        self.retry = ControlRetry(context, sender if self.video_screen or sender else None)
         device.retrying = True
         self.pairing_since = time.monotonic()
         self.notice = ""
@@ -1704,7 +1716,7 @@ class Preview(F.NSObject):
         if self.retry and link:
             # Keep checking the original receiver and phone through every
             # backoff and cancellation, even after Bluetooth connects.
-            if self.retry.context != self.reconnect_identity(link):
+            if not self.retry.matches(self.reconnect_identity(link), self.sender_name(), live):
                 self.disconnect()
                 link = None
             elif link.reconnecting:

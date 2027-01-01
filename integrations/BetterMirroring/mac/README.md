@@ -88,7 +88,8 @@ leaves the system pairing intact.
 
 If control drops, unlock the iPhone and click **Reconnect Control** once.
 Keep this tab visible. BetterMirroring retries the selected phone with
-longer pauses between attempts, up to 30 seconds. **Stop Waiting** cancels
+longer pauses between attempts, up to 30 seconds. Recovery can take a few
+minutes. You don’t need to keep clicking. **Stop Waiting** cancels
 retries and leaves video on. When keyboard and touch are ready, check the
 receiver on the iPhone and click **Enable Control**. Each new drop needs a
 new click. Changing tabs or ending the stream cancels recovery.

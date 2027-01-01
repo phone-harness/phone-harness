@@ -693,6 +693,30 @@ class PickerTests(unittest.TestCase):
         cm.scanForPeripheralsWithServices_options_.assert_not_called()
         cm.retrieveConnectedPeripheralsWithServices_.assert_not_called()
 
+    def test_retry_before_video_pins_first_sender_and_stops_on_change(self):
+        from .test_airplay import encode
+        from PIL import Image
+        session, device, pm = self.select_live(saved=True)
+        session.receiver = MagicMock(video_name=None, audio=None)
+        self.app.pairing_since = 0
+        self.app.tick_(None)
+        self.app.reconnect_input(device, device.link)
+        self.app.tick_(None)
+        self.assertIsNone(self.app.retry.sender)
+        session.receiver.video_name = "Studio"
+        self.app.tick_(None)
+        session.screen.video(next(encode([Image.new("RGB", (240, 360), "red")])))
+        self.app.tick_(None)
+        self.assertEqual(self.app.retry.sender, "Studio")
+        self.assertIs(self.app.device, device)
+        self.assertIsNone(self.app.controls)
+        session.receiver.video_name = "Other"
+        self.app.tick_(None)
+        self.assertIsNone(self.app.retry)
+        self.assertIsNone(self.app.device)
+        self.assertIsNone(self.app.controls)
+        pm.updateValue_forCharacteristic_onSubscribedCentrals_.assert_not_called()
+
     def test_retry_stops_if_sender_changes_during_backoff(self):
         device, pm, _ = self.reconnect_sheet()
         self.app.reconnect_button.performClick_(None)
@@ -966,8 +990,14 @@ class PickerTests(unittest.TestCase):
         import threading
         import time
         import AppKit as a
-        from Foundation import NSDate, NSRunLoop
+        from Foundation import NSDate, NSOperationQueue, NSRunLoop
         from phone_harness.mac_mirror import MacMirror, SESSION
+
+        def pump_until(done):
+            until = time.monotonic() + 5
+            while not done() and time.monotonic() < until:
+                NSRunLoop.currentRunLoop().runUntilDate_(NSDate.dateWithTimeIntervalSinceNow_(.01))
+            self.assertTrue(done(), "AppKit did not drain the main queue in time")
 
         home = self.enterContext(tempfile.TemporaryDirectory(dir="/tmp"))
         self.enterContext(patch.dict(os.environ, HOME=home))
@@ -982,6 +1012,12 @@ class PickerTests(unittest.TestCase):
             worker.start()
             self.assertTrue(started.wait(2))
             try:
+                # Offscreen tests don't run NSApplication.run(). Drain queued
+                # window setup on the real AppKit queue before starting the
+                # time-sensitive client request, including on busy CI runners.
+                ready = threading.Event()
+                loop.call_soon_threadsafe(NSOperationQueue.mainQueue().addOperationWithBlock_, ready.set)
+                pump_until(ready.is_set)
                 self.app.details_(None)
                 prompt.call_args.args[1](a.NSAlertSecondButtonReturn)
                 os.environ[SESSION] = self.app.agent.code
@@ -989,9 +1025,7 @@ class PickerTests(unittest.TestCase):
                 client = MacMirror()
                 with ThreadPoolExecutor(max_workers=1) as pool:
                     call = pool.submit(client.send, "input.tap", x=18, y=27)
-                    until = time.monotonic() + 5
-                    while not call.done() and time.monotonic() < until:
-                        NSRunLoop.currentRunLoop().runUntilDate_(NSDate.dateWithTimeIntervalSinceNow_(.01))
+                    pump_until(call.done)
                     call.result(timeout=1)
                 sent = pm.updateValue_forCharacteristic_onSubscribedCentrals_.call_args_list
                 self.assertEqual(len(sent), 3)
