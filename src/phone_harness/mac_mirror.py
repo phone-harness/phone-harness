@@ -46,9 +46,10 @@ class MacMirror(Backend):
             raise ValueError("BetterMirroring request too large.")
         connected = False
         try:
+            path = socket_path(self.code)
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                 client.settimeout(40)
-                client.connect(socket_path(self.code))
+                client.connect(path)
                 connected = True
                 client.sendall(request)
                 with client.makefile("rb") as stream:

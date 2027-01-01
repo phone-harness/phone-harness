@@ -51,7 +51,9 @@ class PersonalPhone(unittest.TestCase):
             apple.assert_called_once()
             self.assertEqual(config.cli(["set", "ios.backend", "bettermirroring"]), 0)
             self.assertEqual(transport.connect("iphone").name, "bettermirroring")
-            self.assertEqual(admin.run_doctor("ios"), 1)  # no access code
+            with patch("phone_harness.mac_mirror.socket.socket") as opened:
+                self.assertEqual(admin.run_doctor("ios"), 1)  # no access code
+                opened.assert_not_called()
             apple.assert_called_once()
             self.assertEqual(config.cli(["unset", "ios.backend"]), 0)
             self.assertEqual(transport.connect("ios").name, "unselected")
