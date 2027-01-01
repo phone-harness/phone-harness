@@ -107,6 +107,24 @@ class ExistingTests(unittest.TestCase):
         link.centralManager_didConnectPeripheral_(manager, phone)
         return route
 
+    def test_agent_can_observe_backpressure_without_queuing_reports(self):
+        from digitizer import TOUCH, EMPTY
+        from reports import KEYBOARD
+        self.subscribe(KEYBOARD)
+        self.subscribe(TOUCH)
+        update = self.pm.updateValue_forCharacteristic_onSubscribedCentrals_
+        update.side_effect = [False, True]
+        self.assertFalse(self.device.send_now(TOUCH, EMPTY))
+        self.assertFalse(self.device.pending)
+        epoch = self.device.capacity_epoch
+        self.device.peripheralManagerIsReadyToUpdateSubscribers_(object())
+        self.assertEqual(self.device.capacity_epoch, epoch)
+        self.device.peripheralManagerIsReadyToUpdateSubscribers_(self.pm)
+        self.assertNotEqual(self.device.capacity_epoch, epoch)
+        self.assertEqual(update.call_count, 1)
+        self.assertTrue(self.device.send_now(TOUCH, EMPTY))
+        self.assertEqual(self.device.sent[TOUCH], 1)
+
     def test_short_keyboard_burst_waits_for_capacity_without_losing_control(self):
         from digitizer import TOUCH
         from reports import KEYBOARD, IDLE, key_report
@@ -605,27 +623,99 @@ class ExistingTests(unittest.TestCase):
         self.assertTrue(all(call.args[2] == [self.phone] for call in reports))
 
     def test_stalled_target_retries_only_that_link_while_video_stays_live(self):
-        import AppKit
         app = self.waiting_window()
         self.link.choose(self.phone)
         self.link.centralManager_didConnectPeripheral_(self.cm, self.phone)
         app.pairing_since = time.monotonic() - 12
         self.picture(app)
         video = app.session
-        self.assertEqual(app.existing.title(), "Fix Control…")
+        self.assertEqual(app.reconnect_button.title(), "Reconnect Control")
         self.assertIsNone(app.controls)
         with patch("preview.A.NSAlert") as alerts, patch.object(self.cb, "CBPeripheralManager"):
-            app.existing.performClick_(None)
-            _, answer = alerts.new.return_value.beginSheetModalForWindow_completionHandler_.call_args.args
-            answer(AppKit.NSAlertFirstButtonReturn)
+            app.reconnect_button.performClick_(None)
+            alerts.new.assert_not_called()
         self.assertIs(app.session, video)
-        self.assertIsNot(app.device, self.device)
+        self.assertIs(app.device, self.device)
         self.assertIs(app.device.link.target, self.phone)
         self.assertFalse(app.device.ready())
         self.assertIsNone(app.controls)
         self.assertTrue(video.screen.usable())
-        self.cm.cancelPeripheralConnection_.assert_not_called()
+        self.cm.cancelPeripheralConnection_.assert_called_once_with(self.phone)
+        self.assertIsNone(app.reconnect_button)
+        self.assertIn("Disconnecting Bluetooth", app.status.stringValue())
+        self.link.centralManager_didDisconnectPeripheral_error_(self.cm, self.phone, None)
+        with patch("preview.time.monotonic", return_value=self.link.resume_at + .1):
+            app.tick_(None)
+            app.tick_(None)
+        self.assertIn("Reconnecting Bluetooth", app.status.stringValue())
+        self.assertEqual(self.cm.connectPeripheral_options_.call_count, 2)
+        self.cm.connectPeripheral_options_.assert_called_with(self.phone, None)
+        self.pm.removeAllServices.assert_not_called()
         self.pm.updateValue_forCharacteristic_onSubscribedCentrals_.assert_not_called()
+
+    def test_reconnect_does_not_republish_or_reset_another_phones_shared_route(self):
+        from digitizer import TOUCH
+        from reports import KEYBOARD
+        self.subscribe(KEYBOARD)
+        self.subscribe(TOUCH)
+        second = self.peer("Work", "B")
+        other = self.second_route(second)
+        self.subscribe(KEYBOARD, second)
+        cm = other.link.manager
+        self.assertTrue(other.reconnect())
+        cm.cancelPeripheralConnection_.assert_called_once_with(second)
+        self.assertFalse(other.kinds)
+        self.assertTrue(self.device.ready())
+        self.device.peripheralManager_central_didUnsubscribeFromCharacteristic_(
+            self.pm, second, other.inputs[KEYBOARD])
+        self.assertIsNone(other.error)
+        other.link.centralManager_didDisconnectPeripheral_error_(cm, second, None)
+        other.link.resume_reconnect(other.link.resume_at + .1)
+        cm.connectPeripheral_options_.assert_called_with(second, None)
+        self.assertEqual(cm.connectPeripheral_options_.call_count, 2)
+        other.link.centralManager_didConnectPeripheral_(cm, second)
+        self.subscribe(TOUCH, second)
+        self.assertFalse(other.ready())
+        self.subscribe(KEYBOARD, second)
+        self.assertTrue(other.ready() and self.device.ready())
+        self.cm.cancelPeripheralConnection_.assert_not_called()
+        self.pm.removeAllServices.assert_not_called()
+        self.pm.updateValue_forCharacteristic_onSubscribedCentrals_.assert_not_called()
+
+    def test_reconnect_waits_for_system_release_not_just_local_cancellation(self):
+        self.link.choose(self.phone)
+        self.link.centralManager_didConnectPeripheral_(self.cm, self.phone)
+        self.assertTrue(self.device.reconnect())
+        self.link.centralManager_didDisconnectPeripheral_error_(self.cm, self.phone, None)
+        start = self.link.next_probe
+        for delay in (0, .4, 2.0, 3.1):
+            self.link.resume_reconnect(start + delay)
+            self.cm.connectPeripheral_options_.assert_called_once_with(self.phone, None)
+        # Only a similarly named device remains. Reconnect immediately to
+        # the original object, even if the system list changes again.
+        self.lookup.return_value = [self.peer("Test Phone", "B")]
+        self.link.resume_reconnect(start + 3.17)
+        self.assertEqual(self.cm.connectPeripheral_options_.call_count, 2)
+        self.cm.connectPeripheral_options_.assert_called_with(self.phone, None)
+        self.assertFalse(self.link.shared_link)
+        self.lookup.return_value = [self.phone]
+        self.link.resume_reconnect(start + 3.25)
+        self.assertEqual(self.cm.connectPeripheral_options_.call_count, 2)
+        self.cm.scanForPeripheralsWithServices_options_.assert_not_called()
+
+    def test_mac_retaining_connection_is_bounded_and_explained(self):
+        self.link.choose(self.phone)
+        self.link.centralManager_didConnectPeripheral_(self.cm, self.phone)
+        self.assertTrue(self.device.reconnect())
+        self.link.centralManager_didDisconnectPeripheral_error_(self.cm, self.phone, None)
+        end = self.link.resume_at
+        self.link.resume_reconnect(end - .1)
+        self.cm.connectPeripheral_options_.assert_called_once()
+        self.link.resume_reconnect(end)
+        self.link.centralManager_didConnectPeripheral_(self.cm, self.phone)
+        self.assertEqual(self.cm.connectPeripheral_options_.call_count, 2)
+        self.assertIn("macOS still listed", self.link.note)
+        self.assertFalse(self.device.ready())
 
     def test_ending_receiver_cancels_only_its_own_sheet_and_discards_late_result(self):
         import AppKit

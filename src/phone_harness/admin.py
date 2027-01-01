@@ -22,11 +22,30 @@ _failures = []
 
 def run_doctor(platform=None):
     from . import config
-    from .transport import local_platform
+    from .transport import local_platform, validate_mac_grant
+    try:
+        validate_mac_grant(platform)
+    except RuntimeError as exc:
+        print(f"  [FAIL] {exc}")
+        return 1
     platform = (platform or config.get("platform")).lower()
     print(f"phone-harness doctor — {platform}"
           f"{'' if platform == config.get('platform') else '  (default is ' + config.get('platform') + ')'}\n")
     _failures.clear()
+    if sys.platform == "darwin" and platform in ("ios", "iphone"):
+        from .transport import MAC_CHOICE, connect
+        backend = config.get("ios.backend")
+        if backend not in ("apple", "bettermirroring"):
+            print(f"  [FAIL] {MAC_CHOICE}")
+            return 1
+        if backend == "bettermirroring":
+            try:
+                bounds = connect("ios").send("screen.bounds")
+            except RuntimeError as exc:
+                print(f"  [FAIL] {exc}")
+                return 1
+            print(f"  [PASS] BetterMirroring agent access ready ({bounds['w']} x {bounds['h']}).")
+            return 0
     if platform == "android":
         _doctor_android()
     elif sys.platform in ("win32", "linux"):
@@ -35,8 +54,11 @@ def run_doctor(platform=None):
             return 1
         from .wireless import doctor
         return doctor()
-    else:
+    elif platform in ("ios", "iphone", "ipad"):
         _doctor_ios()
+    else:
+        print("  [FAIL] Choose ios for a personal iPhone or android for Android.")
+        return 1
     ok = not _failures
     print("\nall clear" if ok else "\nfix the FAILs above, then re-run")
     if not ok:

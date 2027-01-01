@@ -77,7 +77,11 @@ class SkillOutput(unittest.TestCase):
         for term in ("PHONE_HARNESS_PLATFORM=ios", "phone-harness iphone start",
                      "older CLI", "Screen Mirroring", "Zoom on at 1x"):
             self.assertIn(term, setup)
-        self.assertIn("Agent control on Mac still uses Apple's iPhone Mirroring", text)
+        self.assertIn("iPhone Mirroring or BetterMirroring?", text)
+        self.assertIn("Neither is the default", text)
+        for term in ("PHONE_HARNESS_IOS_BACKEND=apple", "PHONE_HARNESS_IOS_BACKEND=bettermirroring",
+                     "PHONE_HARNESS_BETTERMIRRORING_SESSION", "Allow Agent", "Never switch on failure"):
+            self.assertIn(term, text)
 
     def test_skill_says_how_reserving_a_phone_works(self):
         """What an agent has to get right before it reserves or cancels for someone."""

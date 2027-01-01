@@ -14,6 +14,9 @@ from .term import Parser
 
 def _usage():
     iphone = ""
+    if sys.platform == "darwin":
+        iphone = ("  phone-harness config set ios.backend apple            Apple iPhone Mirroring\n"
+                  "  phone-harness config set ios.backend bettermirroring  BetterMirroring\n")
     if sys.platform in ("win32", "linux"):
         iphone = ("  phone-harness iphone start    control a personal iPhone with BetterMirroring\n"
                   "  phone-harness iphone preview  open the manual viewer\n")

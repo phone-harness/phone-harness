@@ -12,7 +12,7 @@ On Apple Silicon, open the [disk image](https://github.com/phone-harness/phone-h
 and drag **BetterMirroring** to Applications. If you already have a copy in
 `~/Applications`, replace it there to avoid duplicates. The current build is
 ad hoc signed and unnotarized. macOS may block it on first open.
-For agent control the CLI uses Apple’s iPhone Mirroring.
+For [Mac agent control](../../../setup/ios.md#mac), choose iPhone Mirroring or BetterMirroring. The 0.3.4 release lacks **Allow Agent**.
 
 To build the app from a checkout, install
 [uv](https://docs.astral.sh/uv/) and run these commands from the repository root.
@@ -70,6 +70,15 @@ Click to tap, drag to swipe or type in a text field. **Home** goes to the
 Home Screen. **Option–Delete** deletes a word in supported fields.
 Paste uses the iPhone's clipboard.
 
+If Bluetooth reports only “iPhone” for a saved device, check the saved
+identifier and the receiver on the physical phone. Choose **Same iPhone**
+only if you can verify both. Conflicting specific names block input.
+
+**Enable Control** lets you use your mouse and keyboard. To give a local
+agent access, open [ⓘ → Allow Agent](../../../setup/ios.md#bettermirroring).
+Access ends after ten minutes, when control drops or when you choose
+**Stop Agent**. Reconnecting never restores agent access automatically.
+
 ## Save and reconnect
 
 Click **Save Phone** and give the iPhone a name. **Devices** shows what
@@ -77,11 +86,20 @@ you’ve set up and what’s connected now. Saved names, setup history and
 confirmed Bluetooth identifiers stay on this Mac. Removing a saved phone
 leaves the system pairing intact.
 
+If control drops, unlock the iPhone and click **Reconnect Control** once.
+Keep this tab visible. BetterMirroring retries the selected phone with
+longer pauses between attempts, up to 30 seconds. **Stop Waiting** cancels
+retries and leaves video on. When keyboard and touch are ready, check the
+receiver on the iPhone and click **Enable Control**. Each new drop needs a
+new click. Changing tabs or ending the stream cancels recovery.
+
 | What happened | What to do |
 | --- | --- |
 | The iPhone went to sleep or stopped mirroring | Keep the tab open. At **Ready to reconnect**, unlock the phone and choose the same receiver in **Screen Mirroring**. Use the code shown in the tab if asked. |
 | You stopped the receiver or closed its tab | Click **+ → Saved on this Mac → Reconnect** and choose the new receiver on the iPhone. |
 | Video works but control is off | If needed, select the phone in **Paired Devices…**. Check the receiver on that iPhone and click **Enable Control**. |
+| Bluetooth says **Connected** but the tab is waiting for input | Click **Reconnect Control** once. Keep the phone awake. macOS may keep a Bluetooth link open without keyboard or touch. Open **ⓘ** for details. |
+| **ⓘ** offers **Reconnect from iPhone** | This makes the Mac discoverable for up to 45 seconds. On the saved phone, open **AssistiveTouch → Devices → Bluetooth Devices** and tap the Mac if disconnected. Cancel new pairing prompts. If two entries say **Connected**, leave both alone. The tab keeps listening for that phone until you click **Stop Waiting**. |
 | The phone was manually disconnected | Reconnect the Mac in **AssistiveTouch → Devices → Bluetooth Devices** on the iPhone. |
 | The phone says **In use** | Stop control in the indicated tab first. |
 

@@ -1016,6 +1016,31 @@ class DashboardTests(unittest.TestCase):
             self.assertFalse(first.saved_choices())
             pm.updateValue_forCharacteristic_onSubscribedCentrals_.assert_not_called()
 
+            # A dropped input service in the grid must keep its reservation
+            # without starting a retry in the background or in another tab.
+            from devices import states
+            board.toggle.performClick_(None)
+            cm.reset_mock()
+            device.peripheralManager_central_didUnsubscribeFromCharacteristic_(pm, peer, device.inputs[TOUCH])
+            second.tick_(None)
+            self.assertEqual(second.tile.status.stringValue(), "Expand to reconnect control")
+            self.assertEqual(states(phone, second), ("Set up", "Live", "Set up", "Reconnect"))
+            retry = second.reconnect_button
+            second.reconnectControl_(retry)
+            board.toggle.performClick_(None)
+            board.show(first)
+            second.reconnectControl_(retry)
+            self.assertFalse(first.saved_choices())
+            self.assertFalse(first.allowed_peer(str(key)))
+            self.assertIsNone(second.lookup)
+            board.show(second)
+            second.action.performClick_(None)
+            self.assertIn(str(key), first.saved_choices())
+            self.assertTrue(first.session.screen.usable())
+            self.assertTrue(second.session.screen.usable())
+            cm.retrievePeripheralsWithIdentifiers_.assert_not_called()
+            cm.connectPeripheral_options_.assert_not_called()
+
     def test_cancelled_or_expired_guide_never_starts_bluetooth(self):
         from existing import CB
         tab = self.first
@@ -1220,11 +1245,18 @@ class DashboardTests(unittest.TestCase):
             device.peripheralManager_central_didSubscribeToCharacteristic_(pm, peer, device.inputs[KEYBOARD])
             tab.tick_(None)
             self.assertEqual(tab.action.title(), "Cancel Pairing")
+            self.assertFalse(tab.guide.next_step.isHidden())
+            self.assertIn("Waiting for touch", tab.guide.next_step.stringValue())
+            self.assertLessEqual(tab.guide.next_step.frame().origin.y + tab.guide.next_step.frame().size.height,
+                                 tab.guide.scroll.frame().origin.y)
+            self.assertGreater(tab.guide.scroll.frame().size.height, 0)
             self.assertTrue(tab.existing.isHidden())
             tab.canvas.touch(None, "down")
             device.peripheralManager_central_didSubscribeToCharacteristic_(pm, peer, device.inputs[TOUCH])
             tab.tick_(None)
             self.assertIn("Paired iPhone", tab.status.stringValue())
+            self.assertIn("Keyboard and touch ready", tab.guide.next_step.stringValue())
+            self.assertIn("B456", tab.guide.next_step.stringValue())
             self.assertTrue(tab.existing.isHidden())
             self.assertEqual(tab.enable_button.title(), "Enable Control")
             self.assertEqual(tab.action.title(), "Disconnect Input")

@@ -8,7 +8,8 @@ name = "BetterMirroring"
 version = tomllib.loads((root.parents[2] / "pyproject.toml").read_text())["project"]["version"]
 a = Analysis([str(root / "preview.py")], pathex=[str(root.parent / "shared"), str(root.parents[2] / "src")],
              datas=[(str(root / "artwork"), "artwork"), (str(root / "cloud_viewer.js"), ".")],
-             hiddenimports=collect_submodules("zeroconf"), excludes=["tkinter"])
+             # PyAV imports Pillow from its compiled VideoFrame.to_image().
+             hiddenimports=[*collect_submodules("zeroconf"), "PIL.Image"], excludes=["tkinter"])
 pyz = PYZ(a.pure)
 exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name=name, console=False)
 coll = COLLECT(exe, a.binaries, a.datas, name=name)

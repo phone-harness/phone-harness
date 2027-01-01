@@ -11,6 +11,7 @@ from existing import ExistingLink
 from reports import IDLE, INPUT, KEYBOARD, MAP, OUTPUT, POINTER
 
 LOCAL_NAME = "PH Keys"
+RECONNECT_SECONDS = 45
 uuid = CB.CBUUID.UUIDWithString_
 READ = CB.CBCharacteristicPropertyRead
 WRITE = CB.CBCharacteristicPropertyWriteWithoutResponse
@@ -63,6 +64,10 @@ def hid_service():
 
 class Peripheral(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate")]):
     link = publisher = routes = None
+    capacity_epoch = 0
+    listening_saved = False
+    retrying = False
+    reconnect_until = 0
     enrolling = None
     pairing = False
     pairing_filter = None
@@ -129,14 +134,57 @@ class Peripheral(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDel
         self.reconcile(time.monotonic())
 
     @objc.python_method
+    def reconnect(self):
+        # Keep the published keyboard and touch characteristics stable,
+        # including any other phone's active route on the same publisher.
+        if (not self.link or not self.published or self.ready() or self.listening_saved
+                or not self.link.begin_reconnect()):
+            return False
+        self.peer = None
+        self.kinds.clear()
+        self.pending.clear()
+        self.ignored_subscriber = self.accessed = self.map_requested = False
+        self.next_check = 0
+        self.status = "Waiting for input…"
+        return True
+
+    @objc.python_method
+    def can_listen(self):
+        # Never expose a shared publisher or let a name stand in for a saved ID.
+        link = self.link
+        return bool(self.manager and self.published and not self.peer and not self.pairing
+                    and not self.publisher and self.routes is None and not self.enrolling
+                    and link and link.target and link.manager and link.attached and link.requested
+                    and not link.failure and link.saved_key == str(link.target.identifier()))
+
+    @objc.python_method
+    def listen_for_saved(self):
+        if not self.can_listen():
+            return
+        self.link.release_request()
+        self.link.note = "Waiting for the saved iPhone to reconnect from AssistiveTouch."
+        self.listening_saved = True
+        self.reconnect_until = time.monotonic() + RECONNECT_SECONDS
+        self.next_check = 0
+        self.advertise(self.manager)
+
+    @objc.python_method
     def reconcile(self, now):
         """Recover already-subscribed reports for exactly the reserved peer.
 
         macOS need not deliver a new subscription callback on an existing
         connection. A BLE connection alone is never evidence of a HID route.
         """
-        if (not self.manager or not self.published or not self.link or not self.link.target or not self.link.requested
-                or self.link.failure or now < self.next_check or self.ready()):
+        # Discovery has a deadline. An encrypted connection can arrive just
+        # before it, and iOS can subscribe later. Keep the selected ID pinned
+        # and the service published without remaining discoverable.
+        if self.reconnect_until and now >= self.reconnect_until:
+            self.manager.stopAdvertising()
+            self.reconnect_until = 0
+            self.link.note = "Discovery ended. Waiting for keyboard and touch from the saved iPhone."
+        if (not self.manager or not self.published or not self.link or not self.link.target
+                or not (self.link.requested or self.listening_saved)
+                or self.link.reconnecting or self.link.failure or now < self.next_check or self.ready()):
             return
         self.next_check = now + 1
         key = self.link.target.identifier()
@@ -152,10 +200,14 @@ class Peripheral(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDel
             # Both encrypted input endpoints currently list this exact
             # subscriber. The separate outbound BLE callback can arrive late.
             self.link.input_attached = True
+            self.listening_saved = False
+            if self.reconnect_until:
+                self.reconnect_until = 0
+                self.manager.stopAdvertising()
 
     @objc.python_method
     def advertise(self, manager):
-        self.status = "Pair on iPhone…"
+        self.status = "Reconnect on iPhone…" if self.reconnect_until else "Pair on iPhone…"
         manager.startAdvertising_({CB.CBAdvertisementDataServiceUUIDsKey: [uuid("1812")],
                                        CB.CBAdvertisementDataLocalNameKey: LOCAL_NAME})
 
@@ -179,6 +231,18 @@ class Peripheral(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDel
         return detail
 
     @objc.python_method
+    def input_summary(self):
+        if self.ready():
+            return "Keyboard and touch ready"
+        if KEYBOARD in self.kinds and TOUCH not in self.kinds:
+            return "Keyboard ready · Waiting for touch"
+        if TOUCH in self.kinds and KEYBOARD not in self.kinds:
+            return "Touch ready · Waiting for keyboard"
+        if KEYBOARD in self.kinds and TOUCH in self.kinds:
+            return "Checking Bluetooth connection"
+        return "Waiting for keyboard and touch"
+
+    @objc.python_method
     def input_progress(self):
         if self.ready():
             return ("Keyboard and touch subscribed.\n"
@@ -199,6 +263,8 @@ class Peripheral(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDel
 
     @objc.python_method
     def stop(self, error=None):
+        self.listening_saved = False
+        self.reconnect_until = 0
         self.pairing_filter = None
         self.error = error
         self.kinds.clear()
@@ -232,6 +298,8 @@ class Peripheral(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDel
                 for route in tuple(self.routes.values()):
                     route.stop("Bluetooth disconnected. Reconnect to resume control.")
             return
+        if self.manager is None or manager != self.manager:
+            return
         if state == CB.CBManagerStatePoweredOn:
             try:
                 self.service, self.values, self.inputs = hid_service()
@@ -247,6 +315,10 @@ class Peripheral(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDel
             self.stop("Bluetooth peripheral mode is unavailable on this Mac.")
 
     def peripheralManager_didAddService_error_(self, manager, service, error):
+        # An asynchronous completion after Stop Waiting must not turn a
+        # cancelled connection request into a new pairing advertisement.
+        if self.manager is None or manager != self.manager:
+            return
         if service == self.info:
             # Device information is optional. Only advertise after HID is installed.
             manager.addService_(self.service)
@@ -268,7 +340,7 @@ class Peripheral(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDel
 
     def peripheralManagerDidStartAdvertising_error_(self, manager, error):
         route = self.enrolling if self.routes is not None else self
-        if not route or route.manager != manager:
+        if not route or route.manager != manager or not (route.pairing or route.reconnect_until):
             return
         if error:
             route.stop(error.localizedDescription())
@@ -326,6 +398,10 @@ class Peripheral(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDel
 
     @objc.python_method
     def subscribe(self, manager, central, char):
+        if self.link and self.link.reconnecting:
+            # Late events can describe the old link. Reconcile the current
+            # subscribers once the new connection is acknowledged.
+            return
         if self.link and not self.link.accepts(central):
             # Publishing HID can wake other paired devices before the chosen
             # phone subscribes. As on shared routes, only the exact target
@@ -349,6 +425,15 @@ class Peripheral(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDel
     def peripheralManager_central_didUnsubscribeFromCharacteristic_(self, manager, central, char):
         route = self if self.routes is None else self.routes.get(central.identifier())
         if route and manager == route.manager and route.peer and route.peer.identifier() == central.identifier():
+            if route.retrying:
+                # A partial subscription can disappear between attempts.
+                # No input is enabled during recovery. Drop its stale state.
+                route.kinds.difference_update(k for k, c in route.inputs.items() if c == char)
+                if not route.kinds:
+                    route.peer = None
+                route.next_check = 0
+                route.status = route.input_summary()
+                return
             route.stop("Bluetooth disconnected. Reconnect to resume control.")
 
     @objc.python_method
@@ -405,13 +490,28 @@ class Peripheral(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDel
                 if data != IDLE:
                     self.drop_typing()
                     continue
-            if not self.manager.updateValue_forCharacteristic_onSubscribedCentrals_(
-                    data, self.inputs[kind], [self.peer]):
+            if not self.deliver(kind, data):
                 return
-            self.sent[kind] += 1
             self.pending.popleft()
+
+    @objc.python_method
+    def deliver(self, kind, data):
+        if not self.manager.updateValue_forCharacteristic_onSubscribedCentrals_(
+                data, self.inputs[kind], [self.peer]):
+            return False
+        self.sent[kind] += 1
+        return True
+
+    @objc.python_method
+    def send_now(self, kind, data):
+        # False means CoreBluetooth did not accept this specific report.
+        # Agent input must never go into the manual queue past revocation.
+        if not self.ready() or self.pending:
+            raise RuntimeError("Bluetooth input is unavailable or busy.")
+        return self.deliver(kind, data)
 
     def peripheralManagerIsReadyToUpdateSubscribers_(self, manager):
         for route in (self,) if self.routes is None else tuple(self.routes.values()):
             if manager == route.manager:
+                route.capacity_epoch += 1
                 route.flush()

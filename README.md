@@ -63,12 +63,12 @@ Install or upgrade phone-harness to the latest stable version with uv using Pyth
 
 Choose **your own iPhone** on Mac, Windows or Linux. On Windows and Linux,
 the agent asks before downloading and starting BetterMirroring. On Mac,
-the agent uses Apple’s iPhone Mirroring and offers BetterMirroring for
-manual control. You can skip that download.
+[choose iPhone Mirroring or BetterMirroring](setup/ios.md#mac) for agent control.
+Mac BetterMirroring agent access requires matching builds newer than the 0.3.4 release.
 
 | Phone | Needs |
 | --- | --- |
-| **iPhone on Mac** | macOS 15+, iPhone Mirroring paired to an iOS 18+ iPhone, Accessibility and Screen Recording permission |
+| **iPhone on Mac** | iPhone Mirroring (macOS 15+, iOS 18+, Accessibility and Screen Recording) or BetterMirroring (AirPlay, Bluetooth and Zoom at 1×) |
 | **iPhone on Windows** (experimental) | [BetterMirroring for Windows](integrations/BetterMirroring/windows/README.md), Bluetooth LE peripheral support, Windows OCR and Zoom at 1× |
 | **iPhone on Linux** (experimental) | [BetterMirroring for Linux](integrations/BetterMirroring/linux/README.md), AirPlay on a trusted LAN, BlueZ LE peripheral support and Zoom at 1× |
 | **Android** | adb and USB debugging, on macOS, Linux or Windows |
@@ -191,7 +191,7 @@ for line in watch.stdout:               # one new message a line, as it arrives
 
 Every phone sits behind the same helpers, so a script written for one runs on the others.
 
-- **iPhone on Mac:** captures the iPhone Mirroring window, reads it with Apple's Vision OCR, and sends taps, swipes and typing as input events.
+- **iPhone on Mac:** reads the screen with Vision OCR. iPhone Mirroring receives window events. BetterMirroring uses the authorized tab’s AirPlay frames and Bluetooth input.
 - **iPhone on Windows:** reads Screen Mirroring with Windows OCR and sends touch and keyboard input over Bluetooth. The same `ios` choice selects the receiver automatically.
 - **iPhone on Linux** uses Screen Mirroring, local English OCR and BlueZ. Select `ios` for an active local CLI session. Android remains the default.
 - **Android:** adb for screenshots and input, the accessibility tree for text. USB or Wi-Fi.

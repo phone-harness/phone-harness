@@ -409,6 +409,10 @@ class Tile:
         text = pane.status.stringValue() if pane.controls else "View only" if pane.last else ""
         if pane.enable_button:
             text = "Expand to enable control"
+        elif pane.reconnect_button:
+            text = "Expand to reconnect control"
+        elif pane.verified and not pane.controls:
+            text = "Reconnecting control…" if not pane.device or not pane.device.ready() else "Rotate to portrait"
         self.status.setStringValue_(text)
         self.status.setToolTip_(text)
         self.status.setTextColor_(POSITIVE if pane.controls else MUTED)

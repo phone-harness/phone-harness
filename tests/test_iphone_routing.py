@@ -22,11 +22,54 @@ class PersonalPhone(unittest.TestCase):
         home = stack.enter_context(tempfile.TemporaryDirectory())
         stack.enter_context(patch.dict(os.environ, PHONE_HARNESS_HOME=home, LOCALAPPDATA=home))
         os.environ["XDG_STATE_HOME"] = str(Path(home) / "state")
-        os.environ.pop("PHONE_HARNESS_PLATFORM", None)
+        for key in ("PLATFORM", "IOS_BACKEND", "BETTERMIRRORING_SESSION", "SESSION"):
+            os.environ.pop("PHONE_HARNESS_" + key, None)
         self.attached = stack.enter_context(patch.object(cloud, "attached", return_value=None))
         stack.enter_context(patch.object(cloud, "lost", return_value=None))
 
+    @patch.object(sys, "platform", "darwin")
+    def test_mac_no_implicit_app_or_permission_request(self):
+        for value in ("", "unknown"):
+            with patch.dict(os.environ, PHONE_HARNESS_IOS_BACKEND=value), \
+                    patch.object(transport.importlib, "import_module") as load, \
+                    patch.object(admin, "_doctor_ios") as apple, contextlib.redirect_stdout(io.StringIO()) as output:
+                for platform in ("iphone", "ios"):
+                    with self.assertRaisesRegex(RuntimeError, "Choose a Mac"):
+                        transport.connect(platform).send("input.tap", x=1, y=2)
+                    self.assertEqual(admin.run_doctor(platform), 1)
+                self.assertIn("ios.backend apple", output.getvalue())
+                self.assertIn("ios.backend bettermirroring", output.getvalue())
+                load.assert_not_called()
+                apple.assert_not_called()
+
+    @patch.object(sys, "platform", "darwin")
+    def test_mac_choice_is_explicit_and_reversible(self):
+        with contextlib.redirect_stdout(io.StringIO()), patch.object(admin, "_doctor_ios") as apple:
+            self.assertEqual(config.cli(["set", "ios.backend", "unknown"]), 2)
+            self.assertEqual(config.cli(["set", "ios.backend", "apple"]), 0)
+            self.assertEqual(admin.run_doctor("ios"), 0)
+            apple.assert_called_once()
+            self.assertEqual(config.cli(["set", "ios.backend", "bettermirroring"]), 0)
+            self.assertEqual(transport.connect("iphone").name, "bettermirroring")
+            self.assertEqual(admin.run_doctor("ios"), 1)  # no access code
+            apple.assert_called_once()
+            self.assertEqual(config.cli(["unset", "ios.backend"]), 0)
+            self.assertEqual(transport.connect("ios").name, "unselected")
+
+    @patch.object(sys, "platform", "darwin")
+    def test_mac_conflicting_grant_never_falls_through(self):
+        os.environ["PHONE_HARNESS_BETTERMIRRORING_SESSION"] = "AABBCCDDEEFF"
+        for backend, platform, cloud_id in (("apple", "ios", ""), ("bettermirroring", "", ""),
+                                            ("bettermirroring", "ios", "cloud-id")):
+            with patch.dict(os.environ, PHONE_HARNESS_PLATFORM=platform, PHONE_HARNESS_SESSION=cloud_id,
+                            PHONE_HARNESS_IOS_BACKEND=backend), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(RuntimeError, "BetterMirroring grant"):
+                    transport.connect()
+                self.assertEqual(admin.run_doctor(), 1)
+        self.attached.assert_not_called()
+
     def test_same_iphone_choice_selects_only_the_host_backend(self):
+        config.set("ios.backend", "apple")
         config.set("platform", "ios")
         for os_name, module, cls in (("darwin", ".ios", "IPhone"),
                                      ("linux", ".wireless", "Wireless"),
@@ -121,7 +164,8 @@ class PersonalPhone(unittest.TestCase):
                 launch.assert_called_with(command, creationflags=0x08000000)
 
     @patch.object(sys, "platform", "darwin")
-    def test_mac_diagnostics_stay_on_mirroring(self):
+    def test_mac_diagnostics_for_explicit_apple_choice(self):
+        config.set("ios.backend", "apple")
         with patch.object(admin, "_doctor_ios") as mac, patch.object(wireless, "doctor") as win, \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(admin.run_doctor("ios"), 0)

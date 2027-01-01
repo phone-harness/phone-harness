@@ -88,6 +88,7 @@ DEFAULTS = {
         "phone": "",           # what a bare `cloud start` names: a catalog id or label; empty = the service's unnamed start
     },
     "ios": {
+        "backend": "",  # Mac personal iPhone, unset until the user chooses
         "restore_clipboard": False,   # put the old clipboard back after a paste
         "paste_settle": 2.0,          # ...after this many seconds, if so
     },
@@ -399,6 +400,9 @@ def cli(args):
     if ns.cmd == "set":
         if ns.key == "platform" and ns.value not in ("ios", "android"):
             print("platform must be ios or android"); return 2
+        if ns.key == "ios.backend" and ns.value not in ("apple", "bettermirroring"):
+            print("ios.backend must be apple or bettermirroring")
+            return 2
         v = set(ns.key, ns.value)
         print(f"{ns.key} = {json.dumps(v)}")
         return 0

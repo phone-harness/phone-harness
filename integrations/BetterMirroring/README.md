@@ -41,7 +41,7 @@ macOS may block the unnotarized app. Windows may flag the unsigned installer.
 3. Turn on **Accessibility → Zoom at 1×**. Hold the iPhone upright, check the receiver and click **Enable Control**.
 
 **Agent control** uses `phone-harness iphone start` on [Windows](windows/README.md#connect-for-cli-use) and [Linux](linux/README.md#cli-access) with the preview closed.
-Mac agents use Apple’s iPhone Mirroring.
+On Mac, [choose iPhone Mirroring or BetterMirroring](../../setup/ios.md#mac). BetterMirroring agent access requires a compatible CLI and Mac app beyond the 0.3.4 release.
 
 ## Availability
 

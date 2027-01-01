@@ -27,11 +27,16 @@ or run `phone-harness iphone preview` separately.
 
 ## Mac
 
-Phone Harness uses Apple’s iPhone Mirroring for agent tasks. For manual
-control of an unlocked phone, [BetterMirroring](../integrations/BetterMirroring/README.md#downloads)
-is an optional download.
+Choose **iPhone Mirroring** or **BetterMirroring** before running diagnostics.
+There is no default Mac iPhone connection. For one process set
+`PHONE_HARNESS_IOS_BACKEND=apple` or `PHONE_HARNESS_IOS_BACKEND=bettermirroring`.
+Use `PHONE_HARNESS_PLATFORM=ios` for each personal phone command.
 
-### Mac requirements
+To remember your choice, run `phone-harness config set ios.backend apple`
+or `phone-harness config set ios.backend bettermirroring`. Clear a saved
+choice with `phone-harness config unset ios.backend`.
+
+### iPhone Mirroring
 
 - A Mac on macOS 15 (Sequoia) or later, with the iPhone Mirroring app.
   Apple's own requirements apply: an iOS 18+ iPhone signed in to the same
@@ -51,13 +56,42 @@ open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibil
 open "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
 ```
 
-### Steps only the user can do
+#### Steps only the user can do
 
 1. Open iPhone Mirroring once and finish pairing (needs the phone in hand).
 2. Grant the two permissions above, then restart the app that runs Python.
 
-### Check
+#### Check
 
 `phone-harness doctor ios`. It checks each step in order and names the first
 one that is missing. If it passes but taps or capture do nothing, look for a
 macOS permission prompt on the Mac.
+
+### BetterMirroring
+
+Mac agent access needs a CLI with `ios.backend` in `phone-harness --help`
+and an app with **Allow Agent**. The 0.3.4 release lacks these features.
+For development, use the CLI and [Mac app](../integrations/BetterMirroring/mac/README.md#open-bettermirroring)
+from the same checkout. Ask before installing or replacing either one.
+
+1. On trusted Wi-Fi, [mirror the unlocked iPhone](../integrations/BetterMirroring/mac/README.md#set-up-your-iphone)
+   to the receiver named in its tab. Keep it upright with **Accessibility → Zoom on at 1×**.
+2. Select the saved phone in **Paired Devices**. For first-time pairing,
+   use **Pair for Control** and **AssistiveTouch → Devices → Bluetooth Devices**.
+   Confirm only matching codes. Verify the checked receiver on the physical
+   phone before clicking **Enable Control**. A name alone cannot verify it.
+3. Open **Connection details → Allow Agent** in that tab. For up to ten
+   minutes, programs under your Mac account can read the mirrored screen
+   and send input. Keep the tab selected. Use its 12-character **Agent**
+   code for every command. Close the dialog before running the check.
+
+```sh
+PHONE_HARNESS_PLATFORM=ios PHONE_HARNESS_IOS_BACKEND=bettermirroring \
+  PHONE_HARNESS_BETTERMIRRORING_SESSION=YOUR_AGENT_CODE phone-harness doctor ios
+```
+
+Use the same three variables for helper scripts. Leave `--session` and
+`PHONE_HARNESS_SESSION` unset. Check the screenshot and recognized text
+before any input. **Connection details → Stop Agent** revokes access.
+Switching tabs, ending the stream or losing control also ends access.
+Verify the phone again for a new grant. Keep the code out of saved settings.

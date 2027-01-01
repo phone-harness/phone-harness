@@ -418,6 +418,11 @@ class SetupPage(SheetBackground):
                   "frees the target. The power button (Stop Session) resets the tab for any iPhone.")
         self.text("If mirroring drops, choose the same receiver again in Screen Mirroring. "
                   "Check the phone before clicking Enable Control again.")
+        self.text("If control drops, unlock the iPhone and click Reconnect Control once. Stay on this tab "
+                  "while it retries until keyboard and touch are ready. Stop Waiting cancels retries "
+                  "and keeps video on.", bold=("Reconnect Control", "Stop Waiting"))
+        self.text("For a local agent, first enable control. Open ⓘ → Allow Agent. "
+                  "If control drops, allow agent access again after reconnecting.", bold=("Allow Agent",))
         self.text("Turn on Grid view to see all phones. Using a phone selects its tab. "
                   "Turn off Grid view to open its tab.", bold=("Grid view",))
         self.y += 14
@@ -500,23 +505,33 @@ class PairingGuide(SheetBackground):
         self.page.setFrameSize_((width, y))
 
     @objc.python_method
-    def arrange(self, device, live, stacked, can_enable):
+    def arrange(self, device, live, stacked, can_enable, stalled=False):
         w, h = self.bounds().size
         x = round((w - self.page.bounds().size.width) / 2)
         ready = bool(device and device.ready())
-        state = (bool(device), ready, live, stacked, can_enable)
+        summary = device.input_summary() if device and device.kinds else ""
+        state = (bool(device), ready, live, stacked, can_enable, summary, stalled,
+                 device and device.status)
         if self.state != state:
             self.state = state
             self.start.setHidden_(bool(device))
-            self.next_step.setHidden_(not device or stacked)
+            self.next_step.setHidden_(not device)
             if can_enable:
-                text = "Check that this iPhone is mirroring to this tab, then click Enable Control below the preview."
+                text = ("Keyboard and touch ready.\nCheck " + self.session.name.split()[-1]
+                        + " on iPhone, then click Enable Control.")
             elif ready:
                 text = ("Keep the iPhone upright and check the input status below the preview." if live else
                         "Select this receiver in Screen Mirroring on the iPhone you just paired.")
+            elif summary:
+                text = summary + "\nKeep this iPhone unlocked and nearby."
+            elif stalled:
+                text = "Still waiting for keyboard and touch.\nAlready connected? Open Retry or Reconnect."
+            elif device and device.status == "Starting Bluetooth…":
+                text = "Starting Bluetooth…\nAllow access on your Mac if asked."
             else:
-                text = "Waiting for your iPhone… If you don’t see the Mac prompt, check behind this window."
-            set_sheet_text(self.next_step, text, ("Enable Control", "Waiting for your iPhone…"))
+                text = "Waiting for your iPhone…\nCheck behind this window for the Mac prompt."
+            set_sheet_text(self.next_step, text, ("Enable Control", "Waiting for your iPhone…",
+                                                 "Keyboard and touch ready.", "Retry or Reconnect"))
         compact = h < 608
         if self.compact != compact:
             self.steps(compact)
@@ -528,10 +543,13 @@ class PairingGuide(SheetBackground):
         self.close.setFrame_(((w - 46, 5 if compact else 18), (30, 30)))
         if stacked:
             self.start.setFrame_(((w - 172, 4), (122, 34)))
+            if device:
+                self.next_step.setFrameOrigin_((x, top))
+                top += self.next_step.frame().size.height + 4
         else:
             self.start.setFrame_(((x, top), (w - 2 * x, 36 if compact else 40)))
             self.next_step.setFrameOrigin_((x, top))
-            top += 48 if compact else 62
+            top += max(48 if compact else 62, self.next_step.frame().size.height + 6 if device else 0)
         self.scroll.setFrame_(((x, top), (w - x, h - top - 4)))
 
 
