@@ -101,3 +101,13 @@ class ReportTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([(r[0], r[2]) for r in reports],
                              [(8, 0), (8, usage), (8, 0), (0, 0)])
             self.assertEqual(reports[-1], IDLE)
+
+    def test_keys_validates_combo_and_supports_plus(self):
+        for bad in (None, 123, "", "++", "cmd+++", "cmd+"):
+            with self.assertRaises(ValueError):
+                keys(bad)
+        self.assertEqual(keys("+"), (key_report("+"), IDLE))
+        self.assertEqual(keys("cmd++"),
+                         (bytes([8]) + bytes(7), key_report("+", 8), bytes([8]) + bytes(7), IDLE))
+        self.assertEqual(keys("shift++"),
+                         (bytes([2]) + bytes(7), key_report("+", 2), bytes([2]) + bytes(7), IDLE))
