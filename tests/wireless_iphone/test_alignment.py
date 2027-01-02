@@ -89,3 +89,26 @@ class Alignment(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, "No pointer motion"):
                 await self.pointer.click(241.4, 890.7)
         self.assertFalse(any(packet[0] for _, packet in self.device.events))
+
+    async def test_long_fast_drag_stays_within_hid_delta_bounds(self):
+        self.frame.width, self.frame.height = 1179, 2556
+        self.pointer.gray = lambda: Image.new("L", (1179, 2556), 85)
+        self.pointer.aim = AsyncMock(return_value=1.0)
+        sent = []
+        self.pointer.send = AsyncMock(side_effect=lambda dx=0, dy=0, buttons=0, wheel=0: sent.append((dx, dy, buttons)))
+        self.device.send = AsyncMock()
+        with patch("gestures.asyncio.sleep", new=AsyncMock()):
+            await self.pointer.drag(1120, 500, 59, 500, duration=0.12, steps=6)
+        moves = [step for step in sent if step[2] == 1 and (step[0] or step[1])]
+        self.assertGreater(len(moves), 6)
+        self.assertTrue(all(-127 <= dx <= 127 and -127 <= dy <= 127 for dx, dy, _ in moves))
+
+    async def test_horizontal_scroll_honors_target_and_steps(self):
+        self.pointer.gray = lambda: Image.new("L", (498, 1080), 85)
+        self.pointer.drag = AsyncMock()
+        await self.pointer.scroll(x=100, y=800, dx=-200, steps=10)
+        self.pointer.drag.assert_awaited_once()
+        x1, y1, x2, y2 = self.pointer.drag.call_args.args
+        self.assertEqual((y1, y2), (800, 800))
+        self.assertTrue(0 <= x2 < x1 < 498)
+        self.assertEqual(self.pointer.drag.call_args.kwargs["steps"], 10)
