@@ -117,16 +117,21 @@ class Wireless(Remote):
                          json.dumps(body) if body else None,
                          {"Content-Type": "application/json", "Authorization": "Bearer " + self.token})
             response = conn.getresponse()
-            data = json.loads(response.read(16 * 1024 * 1024))
-            if not isinstance(data, dict) or (response.status == 200 and
-                    ("result" if path == "/op" else "ops") not in data):
+            raw = response.read(16 * 1024 * 1024)
+            if response.status != 200:
+                try:
+                    err = json.loads(raw)
+                except ValueError:
+                    err = None
+                msg = err.get("error") if isinstance(err, dict) else None
+                raise RuntimeError(msg or f"Local phone request failed (HTTP {response.status}).")
+            data = json.loads(raw)
+            if not isinstance(data, dict) or ("result" if path == "/op" else "ops") not in data:
                 raise ValueError("Invalid receiver response")
         except (OSError, ValueError, http.client.HTTPException):
             raise RuntimeError("Local iPhone connection closed. " + START) from None
         finally:
             conn.close()
-        if response.status != 200:
-            raise RuntimeError(data.get("error", "Local phone access expired."))
         return data
 
     def send(self, op, **kw):

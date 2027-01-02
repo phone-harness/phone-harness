@@ -89,7 +89,15 @@ MODIFIERS = {"ctrl":1, "control":1, "shift":2, "alt":4, "option":4, "cmd":8, "co
 
 
 def keys(combo):
-    *mods, char = combo.lower().split("+")
+    if not isinstance(combo, str) or not combo:
+        raise ValueError("Keyboard combo must be a non-empty string.")
+    lower = combo.lower()
+    if lower == "+":
+        mods, char = [], "+"
+    elif lower.endswith("++") and len(lower) > 2:
+        mods, char = lower[:-2].split("+"), "+"
+    else:
+        *mods, char = lower.split("+")
     mask = 0
     for mod in mods:
         if mod not in MODIFIERS:
