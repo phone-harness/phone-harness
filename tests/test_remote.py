@@ -1,10 +1,13 @@
 """Cloud-phone screenshots use a private temp file, not a fixed path."""
 import base64
+import io
 import os
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
+from unittest import mock
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 if str(SRC) not in sys.path:
@@ -49,3 +52,20 @@ class RemoteCapture(unittest.TestCase):
         path, _ = self.remote._screen_capture(path=dest)
         self.assertEqual(Path(path), dest)
         self.assertEqual(dest.read_bytes(), self.png)
+
+
+class RemoteErrors(unittest.TestCase):
+    def test_non_object_json_http_errors_fall_back_to_status_message(self):
+        remote = Remote("https://example.invalid", "token")
+        for payload in (b"null", b"[]", b'"bad gateway"', b"42", b"not-json"):
+            with self.subTest(payload=payload):
+                err = urllib.error.HTTPError(
+                    "https://example.invalid/ops", 502, "Bad Gateway", {}, io.BytesIO(payload)
+                )
+                with mock.patch("urllib.request.urlopen", side_effect=err):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        remote._call("GET", "/ops")
+                self.assertEqual(str(ctx.exception), "the cloud phone answered 502")
+                self.assertEqual(ctx.exception.status, 502)
+                self.assertIsNone(ctx.exception.code)
+                self.assertEqual(ctx.exception.body, {})
