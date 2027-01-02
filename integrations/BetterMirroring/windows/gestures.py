@@ -183,8 +183,11 @@ class Pointer:
         if not 0 <= x2 < w or not 0 <= y2 < h:
             raise ValueError("Drag destination outside the mirrored screen.")
         gain = await self.aim(x1, y1)
-        steps = min(40, max(3, int(steps)))
-        dx, dy = (x2-x1)/gain/steps, (y2-y1)/gain/steps
+        total_dx, total_dy = (x2-x1)/gain, (y2-y1)/gain
+        peak = max(abs(total_dx), abs(total_dy))
+        min_steps = math.ceil(peak / 127) if peak else 1
+        steps = max(3, min(40, int(steps)), min_steps)
+        dx, dy = total_dx/steps, total_dy/steps
         await self._stroke(round(dx), round(dy), steps, duration)
 
     async def relative(self, dx, dy, steps=1, drag=False):
@@ -219,10 +222,19 @@ class Pointer:
         finally:
             await self.device.send(POINTER, bytes(4))
 
-    async def scroll(self, dx=0, dy=0, **kw):
+    async def scroll(self, x=None, y=None, dx=0, dy=0, steps=14, **kw):
         if dx:
             w, h = self.gray().size
-            await self.drag(w*.5, h*.5, w*.5+min(.4*w, max(-.4*w,dx)), h*.5)
+            span = min(.4*w, max(-.4*w, dx))
+            cx = (x if isinstance(x, (int, float)) and not isinstance(x, bool)
+                  and math.isfinite(x) and 0 <= x < w else w*.5)
+            cy = (y if isinstance(y, (int, float)) and not isinstance(y, bool)
+                  and math.isfinite(y) and 0 <= y < h else h*.5)
+            margin = abs(span)/2 + .05*w
+            center = min(w - margin, max(margin, cx))
+            x1 = min(w - 1, max(0, center - span/2))
+            x2 = min(w - 1, max(0, center + span/2))
+            await self.drag(x1, cy, x2, cy, steps=steps)
             return
         if not dy:
             return
