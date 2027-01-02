@@ -476,19 +476,22 @@ def _listing(limit, direction, since):
 def _pages(device_id, query, most=None):
     """The messages of the iPhone `device_id` that `query` finds, newest first,
     read a page at a time: at most `most` of them, or every one."""
-    given, cursor = 0, None
+    given, cursor, seen_cursors = 0, None, set()
     while most is None or given < most:
         size = PAGE if most is None else min(PAGE, most - given)
         ask = {"limit": size, **query, **({"cursor": cursor} if cursor else {})}
         page = _ask("GET", "/messages?" + urllib.parse.urlencode(ask), device=device_id)
         rows = page.get("messages") if isinstance(page, dict) else None
-        for row in rows or []:
+        if not isinstance(rows, list):
+            return
+        for row in rows:
             if isinstance(row, dict) and (most is None or given < most):
                 given += 1
                 yield row
         cursor = page.get("next_cursor") if isinstance(page, dict) else None
-        if not cursor or not rows:
+        if not isinstance(cursor, str) or not cursor or not rows or cursor in seen_cursors:
             return
+        seen_cursors.add(cursor)
 
 
 def _read(device_id, limit, query):
