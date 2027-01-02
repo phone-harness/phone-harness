@@ -124,6 +124,8 @@ class Remote(Backend):
                 err = json.loads(e.read())
             except ValueError:
                 err = {}
+            if not isinstance(err, dict):
+                err = {}
             message = err.get("error") or f"the cloud phone answered {e.code}"
             if err.get("unsupported"):
                 raise Unsupported(_plain_error(message, Unsupported)) from None
