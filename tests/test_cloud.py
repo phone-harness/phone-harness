@@ -1077,6 +1077,18 @@ class CloudCli(unittest.TestCase):
         self.assertEqual(FakeCloud.stealth_calls, [
             ("PUT", "/me/devices/iph-1/stealth", {"mode": "stealth"})])
 
+    def test_stealth_account_blocked_or_scope_limited_403_is_not_masked(self):
+        self.stealth_phone()
+        for code, msg in (("account_blocked", "Account is blocked"),
+                          ("scope_limited", "Token scope does not allow this action")):
+            with self.subTest(code=code):
+                FakeCloud.stealth_reply = (403, {"error": msg, "code": code})
+                r = self.run_cli("cloud", "stealth", "status")
+                self.assertEqual(r.returncode, 1)
+                self.assertNotIn("Stealth access is disabled", r.stderr)
+                if code == "account_blocked":
+                    self.assertIn(msg, r.stderr)
+
     def test_stealth_rejects_ambiguous_phones_and_invalid_actions_before_writing(self):
         self.stealth_phone()
         FakeCloud.available.append({"platform": "ios", "id": "iph-2", "label": "ios"})
