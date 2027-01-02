@@ -2308,7 +2308,7 @@ def _stealth(args):
         else:
             found = _api("PUT", path, {"mode": "stealth" if action == "on" else "normal"})
     except CloudError as e:
-        if e.status == 403:
+        if e.status == 403 and e.code not in ("account_blocked", "scope_limited"):
             sys.exit("Stealth access is disabled for this iPhone. Ask an administrator to enable it.")
         raise
     if as_json:
