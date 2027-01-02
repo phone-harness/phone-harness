@@ -2315,19 +2315,23 @@ def _stealth(args):
         print(json.dumps(found, indent=2))
         return 0
 
+    required = ("stealth_allowed", "mode", "next_mode", "pending")
+    if not isinstance(found, dict) or any(key not in found for key in required):
+        sys.exit("Phone Harness Cloud returned incomplete Stealth settings. Retry or run with --json.")
+    active = found.get("active_mode")
     print(f"Stealth settings for {_iphone_words(entry.get('label'))} ({entry['id']})")
     rows = []
     if action != "status":
         result = {
-            "live": f"Switched the live session to {found['active_mode'] or found['mode']}.",
+            "live": f"Switched the live session to {active or found['mode']}.",
             "next_session": f"Saved {found['next_mode']} for the next session.",
             "unchanged": "Mode unchanged.",
         }
-        rows.append(("result", result.get(found["applied"]) or found["message"]))
+        rows.append(("result", result.get(found.get("applied")) or found.get("message") or "Mode updated."))
     rows += [
         ("access", "allowed" if found["stealth_allowed"] else "disabled"),
         ("saved mode", found["mode"]),
-        ("active mode", found["active_mode"] or "no active session"),
+        ("active mode", active or "no active session"),
         ("pending", f"{found['next_mode']} for the next session" if found["pending"] else "no"),
     ]
     _print_rows(rows)

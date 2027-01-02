@@ -1077,6 +1077,24 @@ class CloudCli(unittest.TestCase):
         self.assertEqual(FakeCloud.stealth_calls, [
             ("PUT", "/me/devices/iph-1/stealth", {"mode": "stealth"})])
 
+    def test_stealth_incomplete_or_unknown_response_does_not_crash(self):
+        self.stealth_phone()
+        for bad in ({}, []):
+            with self.subTest(body=bad):
+                FakeCloud.stealth_reply = (200, bad)
+                r = self.run_cli("cloud", "stealth", "status")
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("incomplete Stealth settings", r.stderr)
+                self.assertNotIn("Traceback", r.stderr)
+        FakeCloud.stealth_reply = (200, {
+            "mode": "stealth", "next_mode": "stealth", "pending": True,
+            "stealth_allowed": True, "applied": "queued",
+        })
+        r = self.run_cli("cloud", "stealth", "on")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Mode updated.", r.stdout)
+        self.assertIn("no active session", r.stdout)
+
     def test_stealth_rejects_ambiguous_phones_and_invalid_actions_before_writing(self):
         self.stealth_phone()
         FakeCloud.available.append({"platform": "ios", "id": "iph-2", "label": "ios"})
