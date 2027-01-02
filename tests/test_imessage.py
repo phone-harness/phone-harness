@@ -1237,6 +1237,39 @@ class Read(ImessageCase):
         for narrowed in (["--inbound"], ["--since", "1765200000"]):
             self.assertEqual(self.imessage("list", IPHONE, *narrowed).stdout.strip(), "No messages.")
 
+    def test_pages_stops_on_repeating_or_invalid_cursor_and_non_list_messages(self):
+        from phone_harness import imessage as im_mod
+        calls = []
+
+        def repeating(*args, **kwargs):
+            calls.append(args[1])
+            return {"messages": [{"id": "m1"}], "next_cursor": "c1"}
+
+        with unittest.mock.patch.object(im_mod, "_ask", side_effect=repeating):
+            got = list(im_mod._pages(IPHONE, {}))
+        self.assertEqual(got, [{"id": "m1"}, {"id": "m1"}])
+        self.assertEqual(len(calls), 2)
+
+        calls.clear()
+
+        def non_dict_rows(*args, **kwargs):
+            calls.append(args[1])
+            return {"messages": ["bad"], "next_cursor": "c1"}
+
+        with unittest.mock.patch.object(im_mod, "_ask", side_effect=non_dict_rows):
+            got = list(im_mod._pages(IPHONE, {}, most=10))
+        self.assertEqual(got, [])
+        self.assertEqual(len(calls), 2)
+
+        for bad_page in (
+            {"messages": [{"id": "m1"}], "next_cursor": 123},
+            {"messages": "oops", "next_cursor": "c1"},
+        ):
+            with self.subTest(page=bad_page):
+                with unittest.mock.patch.object(im_mod, "_ask", return_value=bad_page) as ask:
+                    list(im_mod._pages(IPHONE, {}))
+                    self.assertEqual(ask.call_count, 1)
+
 
 class Status(ImessageCase):
     def test_status_prints_the_state_the_caps_and_the_use(self):
